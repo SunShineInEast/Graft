@@ -3,47 +3,147 @@
 import base64
 import hashlib
 import json
+import re
 import secrets
+import select
 import socket
 import time
+from http.client import HTTPException
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 
 class CDPConnectionError(RuntimeError):
     """CDP is unavailable or can no longer control the selected tab."""
 
 
-_TIMEOUT = 2
+CDP_COMMAND_TIMEOUT = 4
+_SOCKET_POLL = 0.2
 _MAX_MESSAGE = 8 * 1024 * 1024
 _WEBSOCKET_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
+class _NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def read_cdp_json(port, endpoint, *, timeout=CDP_COMMAND_TIMEOUT):
+    url = f"http://127.0.0.1:{port}{endpoint}"
+    try:
+        opener = build_opener(ProxyHandler({}), _NoRedirects())
+        with opener.open(url, timeout=timeout) as response:
+            data = response.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise ValueError("CDP discovery response is too large")
+        return json.loads(data.decode("utf-8"))
+    except (OSError, HTTPException, ValueError) as error:
+        raise CDPConnectionError(f"Cannot reach CDP at {url}: {error}") from error
+
+
+def debugger_path(url, port, target):
+    websocket = urlsplit(url)
+    if (
+        websocket.scheme != "ws" or websocket.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or websocket.username is not None or websocket.password is not None or websocket.port != port
+        or websocket.query or websocket.fragment
+        or not re.fullmatch(rf"/devtools/{target}/[a-zA-Z0-9_-]+", websocket.path)
+    ):
+        raise ValueError("Expected a loopback CDP WebSocket on the configured port")
+    return websocket.path
+
+
+def page_targets(port):
+    targets = read_cdp_json(port, "/json")
+    if not isinstance(targets, list):
+        raise CDPConnectionError("Expected a list of CDP targets")
+    return [target for target in targets if isinstance(target, dict) and target.get("type") == "page"]
+
+
+def browser_connection(port):
+    version = read_cdp_json(port, "/json/version")
+    try:
+        path = debugger_path(version["webSocketDebuggerUrl"], port, "browser")
+    except (AttributeError, TypeError, ValueError, KeyError) as error:
+        raise CDPConnectionError("CDP discovery did not return a valid browser WebSocket") from error
+    return CDPConnection(port, path)
+
+
 class CDPConnection:
-    def __init__(self, port, path):
+    def __init__(self, port, path, *, timeout=CDP_COMMAND_TIMEOUT):
         self._socket = None
         self._buffer = bytearray()
         self._next_id = 0
-        deadline = time.monotonic() + _TIMEOUT
+        deadline = time.monotonic() + timeout
         try:
-            self._socket = socket.create_connection(("127.0.0.1", port), timeout=_TIMEOUT)
+            self._socket = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+            self._socket.setblocking(False)
             self._handshake(port, path, deadline)
         except (OSError, ValueError) as error:
             self.close()
             raise CDPConnectionError(f"WebSocket handshake failed: {error}") from error
+        except KeyboardInterrupt:
+            self.close()
+            raise
 
     def close(self):
         if self._socket is not None:
             self._socket.close()
             self._socket = None
 
-    def _set_timeout(self, deadline):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("CDP timed out")
-        self._socket.settimeout(remaining)
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def click(self, x, y):
+        for event in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent", type=event, x=x, y=y, button="left", clickCount=1)
+
+    def key(self, name, code, virtual_code, *, modifiers=0):
+        for event in ("rawKeyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent", type=event, key=name, code=code, modifiers=modifiers,
+                      windowsVirtualKeyCode=virtual_code, nativeVirtualKeyCode=virtual_code)
+
+    def set_file_inputs(self, files):
+        root = self.call("DOM.getDocument", depth=0)["root"]["nodeId"]
+        for selector in ('input[type="file"][accept*="image"]', 'input[type="file"]'):
+            node = self.call("DOM.querySelector", nodeId=root, selector=selector)["nodeId"]
+            if node:
+                self.call("DOM.setFileInputFiles", nodeId=node, files=[str(path) for path in files])
+                return True
+        return False
+
+    def _wait_socket(self, deadline, *, writing=False):
+        readers, writers = ([], [self._socket]) if writing else ([self._socket], [])
+        # A short select interval lets Python process Ctrl+C even when Edge is silent.
+        while (remaining := deadline - time.monotonic()) > 0:
+            readable, writable, _ = select.select(readers, writers, [], min(remaining, _SOCKET_POLL))
+            if readable or writable:
+                return
+        raise TimeoutError("CDP timed out")
+
+    def _send(self, payload, deadline):
+        remaining = memoryview(payload)
+        while remaining:
+            self._wait_socket(deadline, writing=True)
+            try:
+                sent = self._socket.send(remaining)
+            except BlockingIOError:
+                continue
+            if not sent:
+                raise ConnectionError("browser closed the WebSocket")
+            remaining = remaining[sent:]
 
     def _receive(self, deadline):
-        self._set_timeout(deadline)
-        chunk = self._socket.recv(65536)
+        while True:
+            self._wait_socket(deadline)
+            try:
+                chunk = self._socket.recv(65536)
+                break
+            except BlockingIOError:
+                continue
         if not chunk:
             raise ConnectionError("browser closed the WebSocket")
         self._buffer.extend(chunk)
@@ -62,8 +162,7 @@ class CDPConnection:
             "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
             f"Sec-WebSocket-Key: {key.decode('ascii')}\r\n\r\n"
         )
-        self._set_timeout(deadline)
-        self._socket.sendall(request.encode("ascii"))
+        self._send(request.encode("ascii"), deadline)
         while b"\r\n\r\n" not in self._buffer:
             if len(self._buffer) >= 16384:
                 raise ValueError("oversized WebSocket handshake")
@@ -92,8 +191,7 @@ class CDPConnection:
             header = bytes((0x80 | opcode, 0xFF)) + size.to_bytes(8, "big")
         mask = secrets.token_bytes(4)
         masked = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
-        self._set_timeout(deadline)
-        self._socket.sendall(header + mask + masked)
+        self._send(header + mask + masked, deadline)
 
     def _read_message(self, deadline):
         message = bytearray()
@@ -125,8 +223,10 @@ class CDPConnection:
                 return json.loads(message.decode("utf-8"))
             fragmented = True
 
-    def call(self, method, **params):
-        deadline = time.monotonic() + _TIMEOUT
+    def call(self, method, *, response_timeout=CDP_COMMAND_TIMEOUT, **params):
+        if self._socket is None:
+            raise CDPConnectionError(f"{method}: CDP WebSocket is closed")
+        deadline = time.monotonic() + min(response_timeout, CDP_COMMAND_TIMEOUT)
         self._next_id += 1
         request_id = self._next_id
         payload = json.dumps({"id": request_id, "method": method, "params": params}).encode("utf-8")
@@ -141,9 +241,12 @@ class CDPConnection:
                 if response.get("id") != request_id:
                     continue
                 if "error" in response:
-                    raise ValueError(response["error"])
+                    raise CDPConnectionError(f"{method}: {response['error']}")
                 return response["result"]
             raise TimeoutError("CDP timed out")
         except (OSError, ValueError, KeyError) as error:
             self.close()
             raise CDPConnectionError(f"{method}: {error}") from error
+        except KeyboardInterrupt:
+            self.close()
+            raise

@@ -2,6 +2,7 @@
 
 import json
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -12,8 +13,14 @@ DEFAULT_SETTINGS = {
     "cdp_port": 9222,
     "auto_verify": False,
     "verify_command": "",
+    "auto_launch_browser": True,
+    "background_browser": True,
+    "browser_profile_dir": "",
+    "allowed_commands": [],
+    "open_log_window": True,
 }
 SETTINGS_PATH = Path(__file__).resolve().parents[1] / "settings.json"
+_LOCK = threading.RLock()
 
 
 class ConfigError(ValueError):
@@ -51,10 +58,29 @@ def _read():
 
 
 def load_settings():
-    settings, needs_save = _read()
-    if needs_save:
-        _save(settings)
-    return settings
+    with _LOCK:
+        settings, needs_save = _read()
+        for key in ("auto_launch_browser", "background_browser", "browser_profile_dir", "open_log_window", "allowed_commands"):
+            value = settings[key]
+            if type(value) is not type(DEFAULT_SETTINGS[key]):
+                raise ConfigError(f"Invalid type for {key} in settings.json")
+        _validate_allowlist(settings["allowed_commands"])
+        if needs_save:
+            _save(settings)
+        return settings
+
+
+def _validate_allowlist(value):
+    if not isinstance(value, list) or any(not isinstance(entry, str) for entry in value):
+        raise ConfigError("allowed_commands must be a JSON array of strings")
+    return value
+
+
+def change_allowlist(change):
+    with _LOCK:
+        values = load_settings()["allowed_commands"].copy()
+        change(values)
+        return set_setting("allowed_commands", values)
 
 
 def get_setting(key):
@@ -85,14 +111,21 @@ def _coerce(key, value):
                 raise ConfigError(message) from error
         if type(value) is not int or not 1 <= value <= 65535:
             raise ConfigError(message)
-    if key == "auto_verify" and type(value) is not bool:
+    if key == "allowed_commands":
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as error:
+                raise ConfigError("allowed_commands must be a JSON array of strings") from error
+        return _validate_allowlist(value)
+    if key in {"auto_verify", "auto_launch_browser", "background_browser", "open_log_window"} and type(value) is not bool:
         if isinstance(value, str):
             normalized = value.strip().lower()
             if normalized in ("true", "false"):
                 return normalized == "true"
-        raise ConfigError("auto_verify must be 'true' or 'false'")
-    if key == "verify_command" and not isinstance(value, str):
-        raise ConfigError("verify_command must be a string")
+        raise ConfigError(f"{key} must be 'true' or 'false'")
+    if key in {"verify_command", "browser_profile_dir"} and not isinstance(value, str):
+        raise ConfigError(f"{key} must be a string")
     return value
 
 
@@ -100,7 +133,8 @@ def set_setting(key, value):
     if key not in DEFAULT_SETTINGS:
         raise ConfigError(f"Unknown setting: {key}")
     value = _coerce(key, value)
-    settings, _ = _read()
-    settings[key] = value
-    _save(settings)
+    with _LOCK:
+        settings, _ = _read()
+        settings[key] = value
+        _save(settings)
     return value

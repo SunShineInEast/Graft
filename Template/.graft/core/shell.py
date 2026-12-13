@@ -2,13 +2,24 @@
 
 import json
 import subprocess
+import sys
+from threading import Lock
 
-from core.config import ConfigError, format_status, get_setting, load_settings, set_setting
+from core.config import ConfigError, change_allowlist, format_status, get_setting, load_settings, set_setting
+from core.log_viewer import LiveLog
 from drivers.auto import AutoDriver, CDPConnectionError
+from drivers.browser import BrowserError, BrowserManager
+from drivers.targets import PROVIDER_PAGES
 
 
 _HELP = """Commands (optional leading /)
-  help, status, clear, exit, quit
+  help, status, show (or login), hide, tile, rotate, clear, exit, quit
+  refresh (or reload), refresh log, newchat
+  btw <question>, steer <instructions>, pause, resume, cancel
+  run <command>, tree, read <file>, diff
+  allowlist | allowlist remove <number> | allowlist clear
+  Attach a file with @path or @"path with spaces"; use /clip for a clipboard image.
+  Approvals: n/d (deny), y (once), a (always); reply reads a pending clipboard response.
   mode <semi|auto> or semi / auto
   provider <gemini|chatgpt> or gemini / chatgpt
   config list | get <key> | set <key> <value>
@@ -34,14 +45,47 @@ def _display(value):
 
 
 class ShellCommands:
-    def __init__(self, project_dir, assume_yes=False):
+    def __init__(self, project_dir, assume_yes=False, *, browser=None):
         self.project_dir = project_dir
         self.assume_yes = assume_yes
+        self.browser = browser if browser is not None else BrowserManager(project_dir)
+        self.log = LiveLog(project_dir)
+        self.broker = None
+        self.auto_input = Lock()
+
+    def prepare_browser(self):
+        if get_setting("mode") == "auto":
+            try:
+                self.browser.ensure_browser_running()
+            except BrowserError as error:
+                self.log.write(f"Warning: {error}. Tasks can fall back to semi.")
+                print(f"Warning: {error}. Tasks can fall back to semi.", file=sys.stderr)
+            else:
+                self._activate_when_idle()
+
+    def _activate_when_idle(self):
+        if self.auto_input.acquire(blocking=False):
+            try:
+                self.activate_provider_tab(self.log.write)
+            finally:
+                self.auto_input.release()
+
+    @staticmethod
+    def activate_provider_tab(log=None):
+        try:
+            with AutoDriver() as driver:
+                driver.activate_tab()
+        except CDPConnectionError as error:
+            message = f"Warning: Could not activate the provider tab: {error}"
+            if log is not None:
+                log(message)
+            print(message, file=sys.stderr)
 
     def banner(self):
         settings = load_settings()
         print("GRAFT")
-        for key in ("mode", "provider", "cdp_port", "auto_verify", "verify_command"):
+        for key in ("mode", "provider", "cdp_port", "auto_verify", "verify_command",
+                    "auto_launch_browser", "background_browser", "browser_profile_dir"):
             value = json.dumps(settings[key], ensure_ascii=False) if key == "verify_command" else _display(settings[key])
             print(f"{key}: {value}")
         print(f"--yes: {'on' if self.assume_yes else 'off'}")
@@ -53,12 +97,14 @@ class ShellCommands:
             return True
         command, *args = parts
         command = command.lower()
-        if command not in {"help", "status", "mode", "semi", "auto", "provider", "gemini", "chatgpt",
-                           "config", "yes", "clear", "exit", "quit"}:
+        if command not in {"help", "status", "show", "login", "hide", "mode", "semi", "auto", "provider", "gemini", "chatgpt",
+                           "config", "yes", "clear", "exit", "quit", "tile", "rotate", "refresh", "reload", "newchat",
+                           "allowlist"}:
             return False
         try:
             self._run(command, args)
-        except (ConfigError, OSError) as error:
+        except (BrowserError, CDPConnectionError, ConfigError, OSError) as error:
+            self.log.write(f"Warning: {error}")
             print(f"graft: error: {error}")
         return True
 
@@ -69,6 +115,20 @@ class ShellCommands:
             print(_HELP)
         elif command == "status" and not args:
             self._status()
+        elif command in {"show", "login"} and not args:
+            self.browser.show_browser()
+        elif command == "hide" and not args:
+            self.browser.hide_browser()
+        elif command == "tile" and not args:
+            print(f"Window layout: {self.browser.tile()}")
+        elif command == "rotate" and not args:
+            print(f"Window layout: {self.browser.rotate()}")
+        elif command == "refresh" and args == ["log"]:
+            self.log.open()
+        elif command in {"refresh", "reload", "newchat"} and not args:
+            self._browser_page(command)
+        elif command == "allowlist":
+            self._allowlist(args)
         elif command in {"semi", "auto"} and not args:
             self._save("mode", command)
         elif command in {"gemini", "chatgpt"} and not args:
@@ -98,6 +158,41 @@ class ShellCommands:
             except CDPConnectionError as error:
                 print(f"CDP: unavailable ({error})")
 
+    def _browser_page(self, command):
+        self.browser.ensure_browser_running()
+        with self.auto_input, AutoDriver(excluded_targets=self.browser.side_targets) as driver:
+            if command == "newchat":
+                url = PROVIDER_PAGES[driver.provider][0] + ("/app" if driver.provider == "gemini" else "/")
+                result = driver.page_command("Page.navigate", url=url)
+                if result.get("errorText"):
+                    raise CDPConnectionError(result["errorText"])
+            else:
+                driver.page_command("Page.reload", ignoreCache=True)
+
+    @staticmethod
+    def _allowlist(args):
+        if not args:
+            commands = get_setting("allowed_commands")
+            if not commands:
+                print("Allowlist is empty.")
+            for number, command in enumerate(commands, 1):
+                print(f"{number}. {command!r}")
+        elif args == ["clear"]:
+            change_allowlist(list.clear)
+            print("Allowlist cleared.")
+        elif len(args) == 2 and args[0] == "remove" and args[1].isascii() and args[1].isdigit():
+            number = int(args[1])
+
+            def remove(commands):
+                if not 1 <= number <= len(commands):
+                    raise ConfigError("Allowlist entry is out of range")
+                commands.pop(number - 1)
+
+            change_allowlist(remove)
+            print(f"Removed allowlist entry {number}.")
+        else:
+            print("Usage: allowlist [remove <number> | clear]")
+
     def _config(self, args):
         if args == ["list"]:
             print(json.dumps(load_settings(), ensure_ascii=False, indent=2))
@@ -111,22 +206,16 @@ class ShellCommands:
         else:
             print("Usage: config list | config get <key> | config set <key> <value>")
 
-    @staticmethod
-    def _save(key, value):
-        print(f"Saved {key} = {json.dumps(set_setting(key, value), ensure_ascii=False)}")
+    def _save(self, key, value):
+        saved = set_setting(key, value)
+        print(f"Saved {key} = {json.dumps(saved, ensure_ascii=False)}")
+        if key == "mode" and saved == "auto":
+            self.prepare_browser()
+        elif key == "provider" and get_setting("mode") == "auto":
+            self._activate_when_idle()
 
 
-def run_shell(commands, run_task):
-    commands.banner()
-    while True:
-        try:
-            request = input("GRAFT > ").strip()
-            if not commands.dispatch(request):
-                try:
-                    run_task(request)
-                except (OSError, ValueError) as error:
-                    print(f"graft: error: {error}")
-        except (EOFError, UserQuit):
-            return 0
-        except KeyboardInterrupt:
-            print()
+def run_shell(commands, run_task, *, no_log_window=False):
+    from core.repl import run_repl
+
+    return run_repl(commands, run_task, no_log_window=no_log_window)

@@ -1,9 +1,11 @@
 """Exchange prompts and responses through the Windows clipboard or a mock file."""
 
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 
 from core.shell import DriverSettingsChanged, ShellCommands, UserQuit, driver_settings
+from core.work import held
 from drivers.base import BaseDriver
 
 
@@ -17,12 +19,24 @@ _GET_CLIPBOARD = (
 class SemiDriver(BaseDriver):
     name = "semi"
 
-    def __init__(self, project_dir, mock_response=None, *, commands=None):
+    def __init__(self, project_dir, mock_response=None, *, commands=None, control=None, label="GRAFT"):
         self.project_dir = Path(project_dir)
         self.mock_response = Path(mock_response) if mock_response is not None else None
         self.prompt = ""
         self.commands = commands if commands is not None else ShellCommands(self.project_dir)
         self.settings = driver_settings()
+        self.control = control
+        self.label = label
+        self.images = []
+
+    def clipboard_access(self):
+        broker = self.commands.broker
+        if self.mock_response is None and self.control is not None and broker is not None:
+            return held(broker.clipboard, self.control)
+        return nullcontext()
+
+    def attach_images(self, files):
+        self.images = files
 
     def send_prompt(self, prompt):
         self.prompt = prompt
@@ -36,17 +50,25 @@ class SemiDriver(BaseDriver):
         if result.returncode:
             detail = result.stderr.decode("utf-8", errors="replace").strip()
             raise OSError(f"clip.exe failed (exit {result.returncode}): {detail}")
-        print("Prompt copied. Paste it into the AI, then copy the AI response.")
+        suffix = "\nAttach these images manually: " + ", ".join(map(str, self.images)) if self.images else ""
+        print(f"[{self.label}] Prompt copied. Paste it into the AI, then copy the AI response.{suffix}")
+        self.images = []
 
     def receive_response(self):
         if self.mock_response is not None:
             return self.mock_response.read_text(encoding="utf-8").removeprefix("\ufeff")
 
         while True:
-            try:
-                shortcut = input("Press Enter to read the clipboard, or type a shortcut: ").strip()
-            except EOFError as error:
-                raise UserQuit from error
+            if self.control is not None and self.commands.broker is not None:
+                self.commands.broker.ask("clipboard", f"[{self.label}] Copy the AI response, then type reply or press Enter.", self.control)
+                if self.label == "GRAFT" and driver_settings() != self.settings:
+                    raise DriverSettingsChanged
+                shortcut = ""
+            else:
+                try:
+                    shortcut = input("Press Enter to read the clipboard, or type a shortcut: ").strip()
+                except EOFError as error:
+                    raise UserQuit from error
             if shortcut:
                 if not self.commands.dispatch(shortcut):
                     print("Type help for commands or press Enter to read the clipboard.")

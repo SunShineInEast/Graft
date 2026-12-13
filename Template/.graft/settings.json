@@ -3,5 +3,10 @@
   "provider": "gemini",
   "cdp_port": 9222,
   "auto_verify": false,
-  "verify_command": ""
+  "verify_command": "",
+  "auto_launch_browser": true,
+  "background_browser": true,
+  "browser_profile_dir": "",
+  "allowed_commands": [],
+  "open_log_window": true
 }

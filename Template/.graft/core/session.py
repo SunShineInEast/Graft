@@ -5,6 +5,8 @@ import sys
 import time
 from contextlib import ExitStack
 
+from core.approval import approve_run
+from core.attachments import resolve_references
 from core.config import ConfigError, load_settings
 from core.inspector import INSPECTIONS, inspect_project
 from core.parser import ParseError, parse_response
@@ -13,19 +15,14 @@ from core.run_logs import record_command, record_inspection
 from core.runner import run_command
 from core.shell import DriverSettingsChanged, ShellCommands, UserQuit, driver_settings
 from core.state import StateError, has_open_plan, parse_state_update, start_task, sync_project_tree, update_project_state
+from core.work import held
 from drivers.auto import AutoDriver, CDPConnectionError
+from drivers.browser import BrowserError
 from drivers.semi import SemiDriver
 
 
-def _approve_run(command):
-    print(f"AI requested RUN: {command!r}")
-    try:
-        return input("Run this command? [y/N] ").strip().lower() in {"y", "yes"}
-    except EOFError:
-        return False
-
-
-def _apply_actions(project_dir, response, assume_yes):
+def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=None):
+    log = commands.log.write if commands is not None else lambda message: None
     try:
         actions = parse_response(response, enforce_workflow=True)
         for action in actions:
@@ -36,13 +33,21 @@ def _apply_actions(project_dir, response, assume_yes):
 
     reports = []
     for action in actions:
+        if control is not None:
+            control.checkpoint()
         kind = action["type"]
+        log(f"[{kind}] {json.dumps(action, ensure_ascii=False)}")
         if kind == "DONE":
             return reports, True
         if kind == "RUN":
             command = action["command"]
-            if assume_yes or _approve_run(command):
-                result = _run_logged(project_dir, kind, command)
+            approved = approve_run(command, commands.assume_yes if commands is not None else assume_yes, log,
+                                   broker=commands.broker if control is not None and commands is not None else None,
+                                   control=control)
+            if approved:
+                if control is not None:
+                    control.checkpoint()
+                result = _run_logged(project_dir, kind, command, control=control, log=log if commands is not None else None)
                 reports.append({**action, **result, "ok": result["exit_code"] == 0})
             else:
                 reports.append({**action, "ok": False, "skipped": True, "error": "RUN was declined"})
@@ -58,99 +63,144 @@ def _apply_actions(project_dir, response, assume_yes):
                 reports.append({"type": kind, "ok": False, "error": str(error)})
         else:
             reports.append(apply_file_action(project_dir, action))
+        log(json.dumps(reports[-1], ensure_ascii=False))
     return reports, False
 
 
-def _run_logged(project_dir, kind, command):
-    result = run_command(project_dir, command)
+def _run_logged(project_dir, kind, command, *, control=None, log=None):
+    options = {"control": control} if control is not None else {}
+    if log is not None:
+        options["emit"] = lambda name, text: log(f"[{kind} {name}] {text}")
+    result = run_command(project_dir, command, **options)
     record_command(project_dir, kind, command, result)
     return result
 
 
-def _verify_changes(project_dir, reports):
+def _verify_changes(project_dir, reports, *, control=None, log=None):
     if not any(report["ok"] and report["type"] in {"WRITE", "PATCH"} for report in reports):
         return None
     settings = load_settings()
     command = settings["verify_command"]
     if settings["auto_verify"] is not True or not isinstance(command, str) or not command.strip():
         return None
-    result = _run_logged(project_dir, "VERIFY", command)
+    if control is not None:
+        control.checkpoint()
+    if log is not None:
+        log(f"[VERIFY] {command!r}")
+    result = _run_logged(project_dir, "VERIFY", command, control=control, log=log)
     return {"type": "VERIFY", "command": command, **result, "ok": result["exit_code"] == 0}
 
 
-def _fallback(project_dir, mock_response, commands, error):
-    print(f"Warning: {error}. Falling back to semi for this session.", file=sys.stderr)
-    return SemiDriver(project_dir, mock_response, commands=commands)
+def _fallback(project_dir, mock_response, commands, error, control=None):
+    warning = f"Warning: {error}. Falling back to semi for this session."
+    commands.log.write(warning)
+    print(warning, file=sys.stderr)
+    return SemiDriver(project_dir, mock_response, commands=commands, control=control)
 
 
-def _select_driver(project_dir, mock_response, commands, connections):
+def _select_driver(project_dir, mock_response, commands, connections, control=None):
     mode, provider, _ = driver_settings()
     if mode == "semi":
-        return SemiDriver(project_dir, mock_response, commands=commands)
+        return SemiDriver(project_dir, mock_response, commands=commands, control=control)
     if mode != "auto":
         raise ConfigError("mode must be 'semi' or 'auto'")
 
     print("mode: auto", flush=True)
     try:
-        auto = connections.enter_context(AutoDriver())
-    except CDPConnectionError as error:
-        return _fallback(project_dir, mock_response, commands, error)
+        commands.browser.ensure_browser_running()
+        auto = connections.enter_context(AutoDriver(excluded_targets=commands.browser.side_targets,
+                                                    checkpoint=control.checkpoint if control else None,
+                                                    progress=commands.log.write if control else None,
+                                                    clock=control.clock if control else None))
+    except (BrowserError, CDPConnectionError) as error:
+        return _fallback(project_dir, mock_response, commands, error, control)
 
     if mock_response is not None:
         print("CDP is reachable. Using the mock response without submitting a prompt.")
-        return SemiDriver(project_dir, mock_response, commands=commands)
+        return SemiDriver(project_dir, mock_response, commands=commands, control=control)
     print(f"[AUTO | {provider.upper()}]")
     return auto
 
 
-def _exchange(driver, prompt, project_dir, mock_response, commands, connections):
+def _exchange(driver, prompt, project_dir, mock_response, commands, connections, *, control=None, images=()):
     while True:
         try:
-            driver.send_prompt(prompt)
+            if control is not None:
+                control.checkpoint()
+            if isinstance(driver, SemiDriver):
+                with driver.clipboard_access():
+                    driver.attach_images(images)
+                    driver.send_prompt(prompt)
+                    return driver, driver.receive_response()
+            with held(commands.auto_input, control):
+                driver.attach_images(images)
+                driver.send_prompt(prompt)
             return driver, driver.receive_response()
         except DriverSettingsChanged:
-            driver = _select_driver(project_dir, mock_response, commands, connections)
+            driver = _select_driver(project_dir, mock_response, commands, connections, control)
         except CDPConnectionError as error:
             driver.close()
-            driver = _fallback(project_dir, mock_response, commands, error)
+            driver = _fallback(project_dir, mock_response, commands, error, control)
 
 
-def run_session(project_dir, request, mock_response, max_turns, *, assume_yes=False, commands=None):
-    commands = commands if commands is not None else ShellCommands(project_dir, assume_yes)
-    start_task(project_dir, request)
+def run_session(project_dir, request, mock_response, max_turns, *, assume_yes=False, commands=None, control=None):
     with ExitStack() as connections:
-        driver = _select_driver(project_dir, mock_response, commands, connections)
-        return _run_turns(project_dir, request, mock_response, max_turns, driver, commands, connections)
+        if commands is None:
+            commands = ShellCommands(project_dir, assume_yes)
+            connections.callback(commands.browser.close_managed_browser)
+        prompt_request, images = resolve_references(project_dir, request)
+        start_task(project_dir, request)
+        commands.log.write(f"Task started: {request}")
+        driver = _select_driver(project_dir, mock_response, commands, connections, control)
+        return _run_turns(project_dir, prompt_request, mock_response, max_turns, driver, commands, connections,
+                          control=control, images=images)
 
 
-def _run_turns(project_dir, request, mock_response, max_turns, driver, commands, connections):
+def _run_turns(project_dir, request, mock_response, max_turns, driver, commands, connections, *, control=None, images=()):
     graft_dir = project_dir / ".graft"
     logs = graft_dir / "logs"
     logs.mkdir(exist_ok=True)
     run_id = time.time_ns()
     previous = "No previous turn."
     failed_verification = None
+    active_settings = driver_settings()
 
     for turn in range(1, max_turns + 1):
+        if control is not None:
+            control.checkpoint()
+        if driver_settings() != active_settings:
+            if isinstance(driver, AutoDriver):
+                driver.close()
+            driver = _select_driver(project_dir, mock_response, commands, connections, control)
+            active_settings = driver_settings()
         rules = sync_project_tree(project_dir)
         prompt = f"{rules}\n\n## User request\n\n{request}\n\n## Previous turn results\n\n{previous}"
+        guidance = control.next_guidance() if control is not None else ""
+        if guidance:
+            prompt += f"\n\n## Updated user instructions\n\n{guidance}"
+        commands.log.write(f"Turn {turn} started" + (f"\nSteer: {guidance}" if guidance else ""))
         try:
-            driver, response = _exchange(driver, prompt, project_dir, mock_response, commands, connections)
+            driver, response = _exchange(driver, prompt, project_dir, mock_response, commands, connections,
+                                         control=control, images=images if turn == 1 else ())
         except UserQuit:
             print("GRAFT run stopped by user.")
             return 0
 
-        reports, done = _apply_actions(project_dir, response, commands.assume_yes)
-        verification = _verify_changes(project_dir, reports)
+        commands.log.write(f"Turn {turn} response:\n{response}")
+        reports, done = _apply_actions(project_dir, response, commands.assume_yes, commands=commands, control=control)
+        verification = _verify_changes(project_dir, reports, control=control, log=commands.log.write)
         if verification is not None:
             reports.append(verification)
             failed_verification = None if verification["ok"] else verification
         waiting_for_read = any(report["type"] in INSPECTIONS for report in reports)
+        denied_run = any(report["type"] == "RUN" and report.get("skipped") for report in reports)
         open_plan = done and has_open_plan(project_dir)
         if done and failed_verification is not None:
             reports.append({"type": "DONE", "ok": False, "error": "Fix the verification failure before DONE"})
         elif done and waiting_for_read:
             reports.append({"type": "DONE", "ok": False, "error": "Review inspection results in the next turn before DONE"})
+        elif done and denied_run:
+            reports.append({"type": "DONE", "ok": False, "error": "Review the declined RUN in the next turn before DONE"})
         elif open_plan:
             reports.append({"type": "DONE", "ok": False, "error": "Finish and check all steps in [PLAN] before DONE"})
         elif done:
@@ -165,11 +215,14 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             json.dump(record, log, ensure_ascii=False, indent=2)
             log.write("\n")
         previous = json.dumps(reports, ensure_ascii=False, indent=2)
-        print(f"Turn {turn} ({log_path.relative_to(project_dir)})\n{previous}")
+        summary = f"Turn {turn} ({log_path.relative_to(project_dir)})\n{previous}"
+        commands.log.write(summary)
+        if control is None:
+            print(summary)
         if failed_verification is not None and verification is None:
             previous += "\n\n## Unresolved verification failure\n\n"
             previous += json.dumps(failed_verification, ensure_ascii=False, indent=2)
-        if done and failed_verification is None and not waiting_for_read and not open_plan:
+        if done and failed_verification is None and not waiting_for_read and not denied_run and not open_plan:
             sync_project_tree(project_dir)
             return 0 if all(report["ok"] for report in reports) else 1
 

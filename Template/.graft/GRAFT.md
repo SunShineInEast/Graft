@@ -19,7 +19,7 @@
 
 - `@@@WRITE: relative/path.py@@@` ghi toàn bộ tệp đến `@@@END@@@`.
 - `@@@PATCH: relative/path.py@@@` nhận một hoặc nhiều cặp `@@@SEARCH@@@` và `@@@REPLACE@@@` trước `@@@END@@@`. Mỗi khối tìm kiếm phải khớp đúng một lần. Có thể để khối thay thế trống.
-- `@@@RUN@@@` đến `@@@END@@@` chạy một lệnh ngắn, tự kết thúc, tại gốc dự án. GRAFT hỏi xác nhận theo mặc định. Output của `RUN` và `VERIFY` có trong `.graft/logs/last_run.log`; dùng `TAIL` hoặc `SLICE` để đọc. Khi kiểm chứng thất bại, sửa lỗi theo kết quả ở lượt sau.
+- `@@@RUN@@@` đến `@@@END@@@` chạy một lệnh ngắn, tự kết thúc, tại gốc dự án. Người dùng có thể từ chối, duyệt một lần hoặc lưu toàn bộ chuỗi lệnh vào allowlist. Báo cáo lượt cho biết lệnh có được chạy hay không. Dùng `TAIL` hoặc `SLICE` đọc `.graft/logs/last_run.log` nếu cần xem output; khi kiểm chứng thất bại, sửa theo kết quả ở lượt sau.
 - `@@@UPDATE_GRAFT@@@` đến `@@@END@@@` là khối cuối của lượt có ghi tệp, ngay trước `@@@DONE@@@` nếu kết thúc. Dùng các tiêu đề `## [SPEC]`, `## [CONTRACTS]`, `## [PITFALLS]`, `## [PLAN]`, `## [TRACE]` và `## [ANCHOR]` cho những mục cần sửa. Giữ thông tin còn đúng và để GRAFT quản lý danh sách tệp.
 - `@@@DONE@@@` đứng cuối, sau khi các bước trong `[PLAN]` đều là `[x]` và kiểm chứng hoàn tất. Dùng `[->]` cho bước đang làm và `[ ]` cho bước chưa làm.
 
