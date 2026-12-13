@@ -1,58 +1,121 @@
-"""Maintain the dynamic project sections of GRAFT.md."""
+"""Persist the six live project sections underneath the fixed workflow."""
 
+import json
 import re
 from pathlib import Path
 
+from core.config import load_settings
+from core.inspector import project_entries
 from core.project_files import resolve_project_path, write_text_atomic
 
 
-_TITLE = "# GRAFT"
-_STATE = "# Phần 1. Trạng thái dự án"
-_PROTOCOL = "# Phần 2. Giao thức phản hồi"
-_SECTIONS = (
-    "## 1. Tổng quan dự án",
-    "## 2. Cây thư mục hiện tại",
-    "## 3. Kiến trúc & Ghi chú kỹ thuật",
-    "## 4. Tiến độ & Bước tiếp theo",
+_TITLES = {
+    "SPEC": "Project Goal & Constraints",
+    "CONTRACTS": "Module Interfaces & Data Schemas",
+    "PITFALLS": "Permanent Lessons & Constraints",
+    "PLAN": "Execution Roadmap",
+    "TRACE": "Execution Log",
+    "ANCHOR": "Current Turn Directive",
+}
+_PITFALLS = (
+    "- Dùng `py` thay vì `python` trên Windows.",
+    "- Dùng lệnh tương thích Windows. Tránh `rm -rf`, `&&` và `./` kiểu POSIX.",
+    "- Lưu tệp văn bản bằng UTF-8 no-BOM.",
 )
-_UPDATABLE = {_SECTIONS[0], _SECTIONS[2], _SECTIONS[3]}
-_HEADINGS = re.compile(r"^ {0,3}#{1,2}[ \t]+[^\r\n]+", re.MULTILINE)
-_PROTOCOL_START = re.compile(rf"^{re.escape(_PROTOCOL)}[ \t]*(?=\r?$)", re.MULTILINE)
-_IGNORED = {".graft", ".git", "__pycache__"}
+_DEFAULTS = {
+    "SPEC": "- Goal: Chưa ghi nhận mục tiêu dự án.\n- Tech Stack: Chưa ghi nhận công nghệ.",
+    "CONTRACTS": "Chưa ghi nhận giao diện hoặc sơ đồ dữ liệu.",
+    "PITFALLS": "\n".join(_PITFALLS),
+    "PLAN": "Chưa có bước thực hiện.",
+    "TRACE": "Chưa ghi nhận thay đổi hoặc kết quả kiểm chứng.",
+    "ANCHOR": "- Active Target: Chưa có tác vụ.\n- Next Action: Xác định yêu cầu và đọc các tệp liên quan.",
+}
+_HEADING = re.compile(r"^ {0,3}##[ \t]+\[([A-Z]+)\](?:[ \t]+.*)?$")
+_TOP_HEADING = re.compile(r"^ {0,3}#{1,2}(?:[ \t]|$)")
+_FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
+_INVENTORY_START = "<!-- GRAFT:FILES -->"
+_INVENTORY_END = "<!-- /GRAFT:FILES -->"
+_INVENTORY = re.compile(rf"\n*{_INVENTORY_START}.*?{_INVENTORY_END}", re.DOTALL)
 
 
 class StateError(ValueError):
-    """GRAFT.md or an AI state update has an invalid structure."""
+    """GRAFT.md or an update has an invalid state structure."""
 
 
-def _sections(text):
-    headings = list(_HEADINGS.finditer(text))
-    for index, heading in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-        yield heading.group().strip(), heading.end(), end
+def _headings(text):
+    fence = ""
+    offset = 0
+    result = []
+    for line in text.splitlines(keepends=True):
+        line_text = line.rstrip("\r\n")
+        marker = _FENCE.match(line_text)
+        if marker:
+            if not fence:
+                fence = marker[1]
+            elif marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif not fence and (heading := _HEADING.fullmatch(line_text)):
+            result.append((heading[1], offset, offset + len(line)))
+        offset += len(line)
+    return result
 
 
-def _rewrite(project_root, updates):
+def _parse_sections(text, headings):
+    sections = {}
+    for index, (key, _, body_start) in enumerate(headings):
+        if key not in _TITLES or key in sections:
+            raise StateError(f"Unknown or repeated project heading [{key}]")
+        end = headings[index + 1][1] if index + 1 < len(headings) else len(text)
+        sections[key] = text[body_start:end].strip().replace("\r\n", "\n")
+    return sections
+
+
+def _legacy_sections(text):
+    sections = _DEFAULTS.copy()
+    layout = re.search(r"(?m)^# Phần 2\. Giao thức phản hồi\s*$|^## Giao thức phản hồi\s*$", text)
+    if not layout:
+        raise StateError("GRAFT.md is missing ## [RULES] Workflow Protocol")
+    notes = text[:layout.start()]
+    previous = list(re.finditer(r"(?m)^## (?:([1-4])\. |Trạng thái hiện tại)[^\r\n]*", notes))
+    mapping = {"1": "SPEC", "3": "CONTRACTS", "4": "TRACE", None: "TRACE"}
+    for index, match in enumerate(previous):
+        key = mapping.get(match[1])
+        if key:
+            end = previous[index + 1].start() if index + 1 < len(previous) else len(notes)
+            body = notes[match.end():end].strip().replace("\r\n", "\n")
+            if body:
+                sections[key] = body
+    return sections
+
+
+def _load(project_root):
     try:
         path = resolve_project_path(project_root, ".graft/GRAFT.md")
     except (ValueError, RuntimeError) as error:
         raise StateError(str(error)) from error
-    with path.open(encoding="utf-8", newline="") as source:
-        original = source.read()
-    boundary = _PROTOCOL_START.search(original)
-    if boundary is None:
-        raise StateError(f"GRAFT.md is missing {_PROTOCOL}")
-    state, protocol = original[:boundary.start()], original[boundary.start():]
-    sections = list(_sections(state))
-    if tuple(title for title, _, _ in sections) != (_TITLE, _STATE, *_SECTIONS):
-        raise StateError("GRAFT.md has missing, repeated, or out-of-order project headings")
+    try:
+        with path.open(encoding="utf-8", newline="") as source:
+            original = source.read()
+    except FileNotFoundError:
+        original = ""
 
-    eol = "\r\n" if "\r\n" in state else "\n"
-    for title, start, end in reversed(sections):
-        if title in updates:
-            body = updates[title].replace("\n", eol)
-            state = state[:start] + eol * 2 + body + eol * 2 + state[end:]
-    updated = state + protocol
+    headings = _headings(original)
+    eol = "\r\n" if "\r\n" in original else "\n"
+    if headings and headings[0][0] == "RULES":
+        live = headings[1:]
+        fixed = original[:live[0][1]] if live else original.rstrip("\r\n") + eol * 2
+        sections = {**_DEFAULTS, **_parse_sections(original, live)}
+    else:
+        rules = Path(__file__).with_name("workflow.md").read_text(encoding="utf-8").rstrip()
+        fixed = ("# GRAFT\n\n" + rules + "\n\n").replace("\n", eol)
+        sections = _legacy_sections(original) if original else _DEFAULTS.copy()
+    return path, original, fixed, sections, eol
+
+
+def _save(document):
+    path, original, fixed, sections, eol = document
+    live = "\n\n".join(f"## [{key}] {title}\n\n{sections[key]}" for key, title in _TITLES.items())
+    updated = fixed + (live + "\n").replace("\n", eol)
     if updated != original:
         write_text_atomic(path, updated)
     return updated
@@ -68,54 +131,87 @@ def _line_count(path):
                     return "nhị phân"
                 count += chunk.count("\n")
                 last = chunk[-1]
-        if last and last != "\n":
-            count += 1
-        return f"{count} dòng"
+            if last and last != "\n":
+                count += 1
+            return f"{count} dòng"
     except UnicodeDecodeError:
         return "không phải văn bản UTF-8"
     except OSError:
         return "không đọc được"
 
 
-def _tree(directory, indent=""):
-    for entry in sorted(directory.iterdir(), key=lambda item: (item.name.casefold(), item.name)):
-        if entry.name.casefold() in _IGNORED:
-            continue
-        name = entry.name.replace("\r", "\\r").replace("\n", "\\n")
-        try:
-            if entry.is_symlink() or entry.resolve() != entry:
-                continue
-            if entry.is_dir():
-                yield f"{indent}{name}/"
-                yield from _tree(entry, indent + "  ")
-            elif entry.is_file():
-                yield f"{indent}{name} ({_line_count(entry)})"
-        except (OSError, RuntimeError):
-            yield f"{indent}{name} (không đọc được)"
+def _inventory(root):
+    rows = []
+    for path, depth, is_dir in project_entries(root):
+        name = path.name.replace("\r", "\\r").replace("\n", "\\n")
+        suffix = "/" if is_dir else f" ({_line_count(path)})"
+        rows.append("  " * depth + name + suffix)
+    return "\n".join([_INVENTORY_START, "### Current Project Files", "", "```text",
+                      *(rows or ["(Chưa có tệp dự án)"]), "```", _INVENTORY_END])
+
+
+def _spec(body, verify_command):
+    fields = {"Goal": "Chưa ghi nhận mục tiêu dự án.", "Tech Stack": "Chưa ghi nhận công nghệ."}
+    managed = re.compile(r"(?m)^- (?:Host OS|Response Limit|Verify Command):[^\n]*(?:\n|$)")
+    body = managed.sub("", body).strip()
+    missing = [f"- {key}: {value}" for key, value in fields.items() if not re.search(rf"(?m)^- {key}:", body)]
+    return "\n".join([
+        *missing, body,
+        f"- Verify Command: {json.dumps(verify_command, ensure_ascii=False) if verify_command else 'Chưa cấu hình.'}",
+        "- Host OS: Windows",
+        "- Response Limit: <= 200 lines/turn",
+    ]).strip()
 
 
 def sync_project_tree(project_root):
-    """Refresh the file inventory and return the complete GRAFT.md text."""
-    root = Path(project_root).resolve()
-    tree = "\n".join(_tree(root, "    ")) or "(Chưa có tệp dự án)"
-    return _rewrite(root, {_SECTIONS[1]: f"```text\n{tree}\n```"})
+    """Refresh the project inventory and return the prompt context."""
+    document = _load(project_root)
+    sections = document[3]
+    sections["SPEC"] = _spec(sections["SPEC"], load_settings()["verify_command"])
+    notes = _INVENTORY.sub("", sections["CONTRACTS"]).rstrip()
+    sections["CONTRACTS"] = notes + "\n\n" + _inventory(Path(project_root).resolve())
+    return _save(document)
+
+
+def start_task(project_root, request):
+    document = _load(project_root)
+    target = json.dumps(request, ensure_ascii=False)
+    document[3]["ANCHOR"] = f"- Active Target: {target}\n- Next Action: Đối chiếu kế hoạch và đọc tệp liên quan."
+    _save(document)
+
+
+def has_open_plan(project_root):
+    plan = _load(project_root)[3]["PLAN"]
+    return bool(re.search(r"(?m)^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?\[(?: |->)\](?:\s|$)", plan))
+
+
+def parse_state_update(state_block):
+    text = state_block.replace("\r\n", "\n").replace("\r", "\n").strip()
+    old_headings = {"1. Tổng quan dự án": "SPEC", "3. Kiến trúc & Ghi chú kỹ thuật": "CONTRACTS",
+                    "4. Tiến độ & Bước tiếp theo": "TRACE"}
+    for title, key in old_headings.items():
+        text = re.sub(rf"(?m)^## {re.escape(title)}[ \t]*$", f"## [{key}]", text)
+    headings = _headings(text)
+    if not headings or headings[0][1] != 0:
+        raise StateError("UPDATE_GRAFT must start with a live project heading, such as ## [SPEC]")
+    updates = _parse_sections(text, headings)
+    for key, body in updates.items():
+        if not body or any(_TOP_HEADING.match(line) or _FENCE.match(line) for line in body.splitlines()):
+            raise StateError(f"Use non-empty Markdown notes without top-level headings or fences in [{key}]")
+        if "<!--" in body or re.search(r"(?m)^[ \t]*<", body):
+            raise StateError(f"Raw HTML is reserved in [{key}]")
+    return updates
 
 
 def update_project_state(project_root, state_block):
-    """Apply non-empty STATE sections while preserving the inventory and protocol."""
-    text = state_block.replace("\r\n", "\n").replace("\r", "\n").strip()
-    sections = list(_sections(text))
-    if not sections or not _HEADINGS.match(text):
-        raise StateError("STATE must start with one of the headings for sections 1, 3, or 4")
-
-    updates = {}
-    for title, start, end in sections:
-        if title not in _UPDATABLE or title in updates:
-            raise StateError(f"STATE cannot update the repeated or reserved heading {title!r}")
-        body = text[start:end].strip("\n")
-        if not body.strip():
-            raise StateError(f"STATE section {title!r} is empty")
-        if re.search(r"(?m)^[ \t]*(?:`{3,}|~{3,}|<)|<!--", body):
-            raise StateError("STATE sections must use Markdown prose, lists, and inline code")
-        updates[title] = body
-    _rewrite(project_root, updates)
+    updates = parse_state_update(state_block)
+    document = _load(project_root)
+    sections = document[3]
+    if "PITFALLS" in updates:
+        missing = [line for line in _PITFALLS if line not in updates["PITFALLS"].splitlines()]
+        if missing:
+            updates["PITFALLS"] += "\n\n" + "\n".join(missing)
+    if "CONTRACTS" in updates and (inventory := _INVENTORY.search(sections["CONTRACTS"])):
+        updates["CONTRACTS"] += "\n\n" + inventory[0].lstrip("\n")
+    sections.update(updates)
+    _save(document)

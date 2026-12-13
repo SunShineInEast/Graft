@@ -1,10 +1,9 @@
 """Exchange prompts and responses through the Windows clipboard or a mock file."""
 
-import json
 import subprocess
 from pathlib import Path
 
-from core.config import ConfigError, format_status, load_settings, set_setting
+from core.shell import DriverSettingsChanged, ShellCommands, UserQuit, driver_settings
 from drivers.base import BaseDriver
 
 
@@ -15,20 +14,20 @@ _GET_CLIPBOARD = (
 )
 
 
-class UserQuit(Exception):
-    """The user chose to end the interactive run."""
-
-
 class SemiDriver(BaseDriver):
     name = "semi"
 
-    def __init__(self, project_dir, mock_response=None):
+    def __init__(self, project_dir, mock_response=None, *, commands=None):
         self.project_dir = Path(project_dir)
         self.mock_response = Path(mock_response) if mock_response is not None else None
         self.prompt = ""
+        self.commands = commands if commands is not None else ShellCommands(self.project_dir)
+        self.settings = driver_settings()
 
     def send_prompt(self, prompt):
         self.prompt = prompt
+        self.settings = driver_settings()
+        print(f"[SEMI | {self.settings[1].upper()}]")
         if self.mock_response is not None:
             return
         result = subprocess.run(
@@ -49,10 +48,10 @@ class SemiDriver(BaseDriver):
             except EOFError as error:
                 raise UserQuit from error
             if shortcut:
-                try:
-                    self._handle_shortcut(shortcut)
-                except (ConfigError, OSError) as error:
-                    print(f"graft: error: {error}")
+                if not self.commands.dispatch(shortcut):
+                    print("Type help for commands or press Enter to read the clipboard.")
+                if driver_settings() != self.settings:
+                    raise DriverSettingsChanged
                 continue
 
             result = subprocess.run(
@@ -67,27 +66,3 @@ class SemiDriver(BaseDriver):
                 print("Copy the AI response to the clipboard before continuing.")
                 continue
             return response
-
-    def _handle_shortcut(self, shortcut):
-        parts = shortcut.split(maxsplit=3)
-        if parts == ["/quit"]:
-            raise UserQuit
-        if parts == ["/status"]:
-            print(format_status(self.project_dir))
-        elif parts == ["/config", "list"]:
-            print(json.dumps(load_settings(), ensure_ascii=False, indent=2))
-        elif len(parts) == 2 and parts[0] == "/mode":
-            self._set_config("mode", parts[1])
-        elif len(parts) == 4 and parts[:2] == ["/config", "set"]:
-            value = parts[3]
-            if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
-                value = value[1:-1]
-            self._set_config(parts[2], value)
-        else:
-            print("Shortcuts: /mode <semi|auto>, /config list, /config set <key> <value>, /status, /quit")
-
-    def _set_config(self, key, value):
-        saved = set_setting(key, value)
-        print(f"Saved {key} = {json.dumps(saved, ensure_ascii=False)}")
-        if key == "mode":
-            print(f"The next run will start in {saved} mode.")

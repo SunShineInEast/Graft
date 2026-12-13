@@ -1,0 +1,30 @@
+## [RULES] Workflow Protocol
+
+- **Response Budget** — Toàn bộ phản hồi, kể cả hai dòng hàng rào, tối đa 200 dòng. Chia tác vụ lớn thành các lượt nhỏ và dùng `@@@UPDATE_GRAFT@@@` để bàn giao.
+- **Single-Fence Discipline** — Bọc toàn bộ phản hồi trong duy nhất một khối mã mở bằng đúng bốn dấu huyền rồi đến `text`, đóng bằng đúng bốn dấu huyền. Không viết lời chào hay giải thích bên ngoài. Đặt mỗi thẻ trên một dòng và giữ nguyên thụt đầu dòng.
+- Dùng đường dẫn tương đối với dự án. Đặt đối số có khoảng trắng trong dấu ngoặc kép. Đọc tệp trước khi sửa và bỏ tiền tố số dòng khi chép vào `SEARCH`.
+
+### Đọc và kiểm tra
+
+- `@@@TREE: [dir] [depth]@@@` mặc định là `.` và độ sâu `2`. Cây bỏ qua `.graft`, `.git` và `__pycache__`.
+- `@@@READ: relative/path.py@@@` đọc trọn tệp tối đa 200 dòng, có đánh số dòng. Dùng `SLICE` hoặc `TAIL` nếu tệp dài hơn.
+- `@@@SLICE: relative/path.py:start-end@@@` đọc khoảng đóng 1-indexed, tối đa 200 dòng.
+- `@@@TAIL: relative/path.py [N]@@@` đọc `N` dòng cuối, mặc định 50, tối đa 200.
+- `@@@FIND: pattern [dir_or_file]@@@` tìm regex và trả ngữ cảnh quanh mỗi kết quả. Escape ký tự đặc biệt nếu muốn tìm chuỗi nguyên văn.
+- Chờ kết quả đọc ở lượt kế tiếp. Lượt chỉ đọc không gửi `UPDATE_GRAFT`.
+
+### Sửa, kiểm chứng và bàn giao
+
+- `@@@WRITE: relative/path.py@@@` ghi toàn bộ tệp đến `@@@END@@@`.
+- `@@@PATCH: relative/path.py@@@` nhận một hoặc nhiều cặp `@@@SEARCH@@@` và `@@@REPLACE@@@` trước `@@@END@@@`. Mỗi khối tìm kiếm phải khớp đúng một lần. Có thể để khối thay thế trống.
+- `@@@RUN@@@` đến `@@@END@@@` chạy một lệnh ngắn, tự kết thúc, tại gốc dự án. GRAFT hỏi xác nhận theo mặc định. Output của `RUN` và `VERIFY` có trong `.graft/logs/last_run.log`; dùng `TAIL` hoặc `SLICE` để đọc. Khi kiểm chứng thất bại, sửa lỗi theo kết quả ở lượt sau.
+- `@@@UPDATE_GRAFT@@@` đến `@@@END@@@` là khối cuối của lượt có ghi tệp, ngay trước `@@@DONE@@@` nếu kết thúc. Dùng các tiêu đề `## [SPEC]`, `## [CONTRACTS]`, `## [PITFALLS]`, `## [PLAN]`, `## [TRACE]` và `## [ANCHOR]` cho những mục cần sửa. Giữ thông tin còn đúng và để GRAFT quản lý danh sách tệp.
+- `@@@DONE@@@` đứng cuối, sau khi các bước trong `[PLAN]` đều là `[x]` và kiểm chứng hoàn tất. Dùng `[->]` cho bước đang làm và `[ ]` cho bước chưa làm.
+
+Ví dụ một lượt đọc:
+
+`````text
+````text
+@@@READ: relative/path.py@@@
+````
+`````

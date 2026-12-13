@@ -3,15 +3,18 @@
 import json
 import sys
 import time
+from contextlib import ExitStack
 
-from core.config import ConfigError, get_setting, load_settings
+from core.config import ConfigError, load_settings
+from core.inspector import INSPECTIONS, inspect_project
 from core.parser import ParseError, parse_response
 from core.patcher import apply_file_action
-from core.project_files import read_project_file
+from core.run_logs import record_command, record_inspection
 from core.runner import run_command
-from core.state import StateError, sync_project_tree, update_project_state
+from core.shell import DriverSettingsChanged, ShellCommands, UserQuit, driver_settings
+from core.state import StateError, has_open_plan, parse_state_update, start_task, sync_project_tree, update_project_state
 from drivers.auto import AutoDriver, CDPConnectionError
-from drivers.semi import SemiDriver, UserQuit
+from drivers.semi import SemiDriver
 
 
 def _approve_run(command):
@@ -24,8 +27,11 @@ def _approve_run(command):
 
 def _apply_actions(project_dir, response, assume_yes):
     try:
-        actions = parse_response(response)
-    except ParseError as error:
+        actions = parse_response(response, enforce_workflow=True)
+        for action in actions:
+            if action["type"] == "UPDATE_GRAFT":
+                parse_state_update(action["content"])
+    except (ParseError, StateError) as error:
         return [{"type": "PARSE", "ok": False, "error": str(error)}], False
 
     reports = []
@@ -36,21 +42,29 @@ def _apply_actions(project_dir, response, assume_yes):
         if kind == "RUN":
             command = action["command"]
             if assume_yes or _approve_run(command):
-                result = run_command(project_dir, command)
+                result = _run_logged(project_dir, kind, command)
                 reports.append({**action, **result, "ok": result["exit_code"] == 0})
             else:
                 reports.append({**action, "ok": False, "skipped": True, "error": "RUN was declined"})
-        elif kind == "READ":
-            reports.append(read_project_file(project_dir, action["path"]))
-        elif kind == "STATE":
+        elif kind in INSPECTIONS:
+            report = inspect_project(project_dir, action)
+            record_inspection(project_dir, action, report)
+            reports.append(report)
+        elif kind == "UPDATE_GRAFT":
             try:
                 update_project_state(project_dir, action["content"])
-                reports.append({"type": "STATE", "ok": True})
+                reports.append({"type": kind, "ok": True})
             except (StateError, OSError, UnicodeError) as error:
-                reports.append({"type": "STATE", "ok": False, "error": str(error)})
+                reports.append({"type": kind, "ok": False, "error": str(error)})
         else:
             reports.append(apply_file_action(project_dir, action))
     return reports, False
+
+
+def _run_logged(project_dir, kind, command):
+    result = run_command(project_dir, command)
+    record_command(project_dir, kind, command, result)
+    return result
 
 
 def _verify_changes(project_dir, reports):
@@ -60,39 +74,56 @@ def _verify_changes(project_dir, reports):
     command = settings["verify_command"]
     if settings["auto_verify"] is not True or not isinstance(command, str) or not command.strip():
         return None
-    result = run_command(project_dir, command)
+    result = _run_logged(project_dir, "VERIFY", command)
     return {"type": "VERIFY", "command": command, **result, "ok": result["exit_code"] == 0}
 
 
-def _fallback(project_dir, mock_response, error):
+def _fallback(project_dir, mock_response, commands, error):
     print(f"Warning: {error}. Falling back to semi for this session.", file=sys.stderr)
-    return SemiDriver(project_dir, mock_response)
+    return SemiDriver(project_dir, mock_response, commands=commands)
 
 
-def run_session(project_dir, request, mock_response, max_turns, *, assume_yes=False):
-    mode = get_setting("mode")
+def _select_driver(project_dir, mock_response, commands, connections):
+    mode, provider, _ = driver_settings()
     if mode == "semi":
-        driver = SemiDriver(project_dir, mock_response)
-        return _run_turns(project_dir, request, mock_response, max_turns, mode, driver, assume_yes)
+        return SemiDriver(project_dir, mock_response, commands=commands)
     if mode != "auto":
         raise ConfigError("mode must be 'semi' or 'auto'")
 
     print("mode: auto", flush=True)
     try:
-        auto = AutoDriver()
+        auto = connections.enter_context(AutoDriver())
     except CDPConnectionError as error:
-        driver = _fallback(project_dir, mock_response, error)
-        return _run_turns(project_dir, request, mock_response, max_turns, mode, driver, assume_yes)
+        return _fallback(project_dir, mock_response, commands, error)
 
-    with auto:
-        driver = auto
-        if mock_response is not None:
-            print("CDP is reachable. Using the mock response without submitting a prompt.")
-            driver = SemiDriver(project_dir, mock_response)
-        return _run_turns(project_dir, request, mock_response, max_turns, mode, driver, assume_yes)
+    if mock_response is not None:
+        print("CDP is reachable. Using the mock response without submitting a prompt.")
+        return SemiDriver(project_dir, mock_response, commands=commands)
+    print(f"[AUTO | {provider.upper()}]")
+    return auto
 
 
-def _run_turns(project_dir, request, mock_response, max_turns, mode, driver, assume_yes):
+def _exchange(driver, prompt, project_dir, mock_response, commands, connections):
+    while True:
+        try:
+            driver.send_prompt(prompt)
+            return driver, driver.receive_response()
+        except DriverSettingsChanged:
+            driver = _select_driver(project_dir, mock_response, commands, connections)
+        except CDPConnectionError as error:
+            driver.close()
+            driver = _fallback(project_dir, mock_response, commands, error)
+
+
+def run_session(project_dir, request, mock_response, max_turns, *, assume_yes=False, commands=None):
+    commands = commands if commands is not None else ShellCommands(project_dir, assume_yes)
+    start_task(project_dir, request)
+    with ExitStack() as connections:
+        driver = _select_driver(project_dir, mock_response, commands, connections)
+        return _run_turns(project_dir, request, mock_response, max_turns, driver, commands, connections)
+
+
+def _run_turns(project_dir, request, mock_response, max_turns, driver, commands, connections):
     graft_dir = project_dir / ".graft"
     logs = graft_dir / "logs"
     logs.mkdir(exist_ok=True)
@@ -104,32 +135,29 @@ def _run_turns(project_dir, request, mock_response, max_turns, mode, driver, ass
         rules = sync_project_tree(project_dir)
         prompt = f"{rules}\n\n## User request\n\n{request}\n\n## Previous turn results\n\n{previous}"
         try:
-            try:
-                driver.send_prompt(prompt)
-                response = driver.receive_response()
-            except CDPConnectionError as error:
-                driver.close()
-                driver = _fallback(project_dir, mock_response, error)
-                driver.send_prompt(prompt)
-                response = driver.receive_response()
+            driver, response = _exchange(driver, prompt, project_dir, mock_response, commands, connections)
         except UserQuit:
             print("GRAFT run stopped by user.")
             return 0
 
-        reports, done = _apply_actions(project_dir, response, assume_yes)
+        reports, done = _apply_actions(project_dir, response, commands.assume_yes)
         verification = _verify_changes(project_dir, reports)
         if verification is not None:
             reports.append(verification)
             failed_verification = None if verification["ok"] else verification
-        waiting_for_read = any(report["type"] == "READ" for report in reports)
+        waiting_for_read = any(report["type"] in INSPECTIONS for report in reports)
+        open_plan = done and has_open_plan(project_dir)
         if done and failed_verification is not None:
             reports.append({"type": "DONE", "ok": False, "error": "Fix the verification failure before DONE"})
         elif done and waiting_for_read:
-            reports.append({"type": "DONE", "ok": False, "error": "Review the READ result in the next turn before DONE"})
+            reports.append({"type": "DONE", "ok": False, "error": "Review inspection results in the next turn before DONE"})
+        elif open_plan:
+            reports.append({"type": "DONE", "ok": False, "error": "Finish and check all steps in [PLAN] before DONE"})
         elif done:
             reports.append({"type": "DONE", "ok": True})
+        mode, provider, _ = driver_settings()
         record = {
-            "turn": turn, "mode": mode, "driver": driver.name,
+            "turn": turn, "mode": mode, "provider": provider, "driver": driver.name,
             "request": request, "response": response, "results": reports,
         }
         log_path = logs / f"run-{run_id}-turn-{turn:02}.json"
@@ -141,7 +169,7 @@ def _run_turns(project_dir, request, mock_response, max_turns, mode, driver, ass
         if failed_verification is not None and verification is None:
             previous += "\n\n## Unresolved verification failure\n\n"
             previous += json.dumps(failed_verification, ensure_ascii=False, indent=2)
-        if done and failed_verification is None and not waiting_for_read:
+        if done and failed_verification is None and not waiting_for_read and not open_plan:
             sync_project_tree(project_dir)
             return 0 if all(report["ok"] for report in reports) else 1
 

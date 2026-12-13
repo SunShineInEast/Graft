@@ -6,11 +6,9 @@ from pathlib import Path, PureWindowsPath
 from core.project_files import resolve_project_path, write_text_atomic
 
 
-def _patch(target, search, replacement):
+def _replace_hunk(contents, search, replacement):
     if not search:
         raise ValueError("SEARCH must not be empty")
-    with target.open(encoding="utf-8", newline="") as source:
-        contents = source.read()
     pattern = r"\r?\n".join(re.escape(line) for line in search.split("\n"))
     matches = re.finditer(f"(?=({pattern}))", contents)
     match = next(matches, None)
@@ -26,6 +24,17 @@ def _patch(target, search, replacement):
     return contents[:start] + replacement + contents[end:]
 
 
+def _patch(target, hunks):
+    with target.open(encoding="utf-8", newline="") as source:
+        contents = source.read()
+    for number, hunk in enumerate(hunks, 1):
+        try:
+            contents = _replace_hunk(contents, hunk["search"], hunk["replacement"])
+        except ValueError as error:
+            raise ValueError(f"PATCH hunk {number}: {error}") from error
+    return contents
+
+
 def apply_file_action(project_dir, action):
     kind = action["type"]
     relative_path = action["path"]
@@ -38,7 +47,7 @@ def apply_file_action(project_dir, action):
         if kind == "WRITE":
             contents = action["content"]
         elif kind == "PATCH":
-            contents = _patch(target, action["search"], action["replacement"])
+            contents = _patch(target, action.get("hunks", [action]))
         else:
             raise ValueError(f"Unsupported file action: {kind}")
         write_text_atomic(target, contents)

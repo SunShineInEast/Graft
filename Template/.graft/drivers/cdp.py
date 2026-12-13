@@ -136,6 +136,8 @@ class CDPConnection:
                 response = self._read_message(deadline)
                 if not isinstance(response, dict):
                     raise ValueError("invalid CDP response")
+                if response.get("method") in {"Inspector.detached", "Inspector.targetCrashed"}:
+                    raise ConnectionError(f"browser reported {response['method']}")
                 if response.get("id") != request_id:
                     continue
                 if "error" in response:

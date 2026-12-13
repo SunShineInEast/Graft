@@ -9,8 +9,9 @@ Xây dựng GRAFT — công cụ điều phối lập trình cục bộ (Web-Bra
 - Không tự ý tạo thêm thư mục ngoài cấu trúc đã định nghĩa (`core/`, `drivers/`, `logs/`).
 
 ## 3. Luật chất lượng code & Bảo trì
-- **Giới hạn độ dài:** Mỗi file `.py` không vượt quá **200 dòng**. Nếu vượt quá, bắt buộc tách module theo đúng chức năng.
-- **Không phụ thuộc ngoài ở lõi:** Chỉ dùng thư viện chuẩn của Python (`pathlib`, `json`, `re`, `subprocess`, `argparse`, `shutil`, `time`). Không cài package ngoài cho Phase 1 và Phase 2.
+- **Tổ chức mã nguồn:** Tách các module Python nội bộ theo trách nhiệm rõ ràng để dễ bảo trì. Các tệp nội bộ không có giới hạn số dòng cố định.
+- **Giới hạn phản hồi Web AI:** Giao thức trong `GRAFT.md` giới hạn toàn bộ phản hồi của Web AI ở **200 dòng mỗi lượt**. Chia tác vụ lớn qua nhiều lượt và bàn giao tiến độ bằng `@@@UPDATE_GRAFT@@@`.
+- **Không phụ thuộc ngoài:** Chỉ dùng thư viện chuẩn của Python. Không cài package ngoài cho GRAFT.
 - **Chuẩn Windows:** Luôn dùng `pathlib.Path` cho đường dẫn và `encoding="utf-8"` cho mọi thao tác đọc/ghi file.
 - **Cấu hình `settings.json`:** Mọi thiết lập phải đọc/ghi qua `core/config.py`. Nếu file thiếu key nào, tự động điền giá trị mặc định thay vì báo lỗi crash.
 

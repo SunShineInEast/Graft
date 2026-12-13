@@ -6,6 +6,7 @@ from pathlib import Path
 
 from core.config import ConfigError, format_status, get_setting, load_settings, set_setting
 from core.session import run_session
+from core.shell import ShellCommands, run_shell
 from core.state import StateError
 
 
@@ -18,7 +19,11 @@ def _print_value(value):
 
 def main():
     parser = argparse.ArgumentParser(description="Manage GRAFT project settings.")
-    commands = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--mode", choices=("semi", "auto"), help="Save the startup mode.")
+    parser.add_argument("--provider", choices=("gemini", "chatgpt"), help="Save the startup provider.")
+    parser.add_argument("-y", "--yes", dest="startup_yes", action="store_true", help="Approve RUN commands at the GRAFT prompt.")
+    parser.add_argument("--mock-response", dest="shell_mock", type=Path, help="Use a UTF-8 reply for tasks at the GRAFT prompt.")
+    commands = parser.add_subparsers(dest="command")
     commands.add_parser("status", help="Show the project directory and current settings.")
     config = commands.add_parser("config", help="Read or update settings.")
     actions = config.add_subparsers(dest="action", required=True)
@@ -37,12 +42,22 @@ def main():
     project_dir = Path(__file__).resolve().parents[1]
 
     try:
+        if args.mode is not None:
+            set_setting("mode", args.mode)
+        if args.provider is not None:
+            set_setting("provider", args.provider)
+        if args.command is None:
+            shell_commands = ShellCommands(project_dir, args.startup_yes)
+            return run_shell(shell_commands, lambda request: run_session(
+                project_dir, request, args.shell_mock, 5, commands=shell_commands,
+            ))
         if args.command == "status":
             print(format_status(project_dir))
         elif args.command == "run":
             if args.max_turns < 1:
                 run.error("--max-turns must be at least 1")
-            return run_session(project_dir, args.request, args.mock_response, args.max_turns, assume_yes=args.yes)
+            return run_session(project_dir, args.request, args.mock_response, args.max_turns,
+                               assume_yes=args.yes or args.startup_yes)
         elif args.action == "list":
             print(json.dumps(load_settings(), ensure_ascii=False, indent=2))
         elif args.action == "get":

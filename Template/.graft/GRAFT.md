@@ -1,36 +1,27 @@
 # GRAFT
 
-# Phần 1. Trạng thái dự án
+## [RULES] Workflow Protocol
 
-## 1. Tổng quan dự án
+- **Response Budget** — Toàn bộ phản hồi, kể cả hai dòng hàng rào, tối đa 200 dòng. Chia tác vụ lớn thành các lượt nhỏ và dùng `@@@UPDATE_GRAFT@@@` để bàn giao.
+- **Single-Fence Discipline** — Bọc toàn bộ phản hồi trong duy nhất một khối mã mở bằng đúng bốn dấu huyền rồi đến `text`, đóng bằng đúng bốn dấu huyền. Không viết lời chào hay giải thích bên ngoài. Đặt mỗi thẻ trên một dòng và giữ nguyên thụt đầu dòng.
+- Dùng đường dẫn tương đối với dự án. Đặt đối số có khoảng trắng trong dấu ngoặc kép. Đọc tệp trước khi sửa và bỏ tiền tố số dòng khi chép vào `SEARCH`.
 
-Chưa ghi nhận mục tiêu và phạm vi dự án.
+### Đọc và kiểm tra
 
-## 2. Cây thư mục hiện tại
+- `@@@TREE: [dir] [depth]@@@` mặc định là `.` và độ sâu `2`. Cây bỏ qua `.graft`, `.git` và `__pycache__`.
+- `@@@READ: relative/path.py@@@` đọc trọn tệp tối đa 200 dòng, có đánh số dòng. Dùng `SLICE` hoặc `TAIL` nếu tệp dài hơn.
+- `@@@SLICE: relative/path.py:start-end@@@` đọc khoảng đóng 1-indexed, tối đa 200 dòng.
+- `@@@TAIL: relative/path.py [N]@@@` đọc `N` dòng cuối, mặc định 50, tối đa 200.
+- `@@@FIND: pattern [dir_or_file]@@@` tìm regex và trả ngữ cảnh quanh mỗi kết quả. Escape ký tự đặc biệt nếu muốn tìm chuỗi nguyên văn.
+- Chờ kết quả đọc ở lượt kế tiếp. Lượt chỉ đọc không gửi `UPDATE_GRAFT`.
 
-```text
-(GRAFT tự cập nhật cây thư mục khi chạy)
-```
+### Sửa, kiểm chứng và bàn giao
 
-## 3. Kiến trúc & Ghi chú kỹ thuật
-
-Chưa ghi nhận kiến trúc, điểm vào hoặc quyết định kỹ thuật.
-
-## 4. Tiến độ & Bước tiếp theo
-
-Chưa ghi nhận công việc đã hoàn thành hoặc bước tiếp theo.
-
-# Phần 2. Giao thức phản hồi
-
-**Bắt buộc bọc toàn bộ phản hồi trong duy nhất một khối mã. Mở bằng đúng bốn dấu huyền rồi đến `text`, đóng bằng đúng bốn dấu huyền. Không viết lời giải thích bên ngoài khối mã.**
-
-Đặt mỗi thẻ trên một dòng riêng. Giữ nguyên thụt đầu dòng và dòng trống trong nội dung tệp. Dùng đường dẫn tương đối với thư mục gốc dự án, phân cách bằng `/`.
-
-- `READ` trả nội dung đánh số dòng ở `Previous turn results`. Đọc tệp hiện có trước khi sửa và chờ lượt tiếp theo. Bỏ tiền tố số dòng khi sao chép vào `SEARCH`.
-- `WRITE` tạo hoặc ghi đè tệp. `PATCH` thay thế một khối `SEARCH` khớp duy nhất. Có thể để `REPLACE` trống để xóa khối. Thao tác ghi trực tiếp chỉ được thực hiện trong dự án và bên ngoài `.graft/`.
-- `RUN` chạy lệnh tại thư mục gốc. GRAFT mặc định hỏi người dùng trước khi chạy và báo kết quả hoặc việc từ chối ở lượt sau. Nếu `VERIFY` thất bại, dùng `stdout` và `stderr` để sửa lỗi trước khi yêu cầu kết thúc.
-- `STATE` cập nhật ghi chú cho phiên chat mới. Giữ lại thông tin còn đúng và ghi rõ mục tiêu, thành phần chính, đường dẫn liên quan, việc đã làm và bước kế tiếp. Dùng đúng ba tiêu đề bên dưới, với đoạn văn, danh sách hoặc mã nội tuyến. GRAFT tự cập nhật mục cây thư mục.
-- `DONE` là hành động cuối. Cập nhật `STATE` trước `DONE`. Khi cần kết quả `READ`, `RUN` hoặc kiểm chứng để quyết định, kết thúc phản hồi sau hành động đang chờ kết quả.
+- `@@@WRITE: relative/path.py@@@` ghi toàn bộ tệp đến `@@@END@@@`.
+- `@@@PATCH: relative/path.py@@@` nhận một hoặc nhiều cặp `@@@SEARCH@@@` và `@@@REPLACE@@@` trước `@@@END@@@`. Mỗi khối tìm kiếm phải khớp đúng một lần. Có thể để khối thay thế trống.
+- `@@@RUN@@@` đến `@@@END@@@` chạy một lệnh ngắn, tự kết thúc, tại gốc dự án. GRAFT hỏi xác nhận theo mặc định. Output của `RUN` và `VERIFY` có trong `.graft/logs/last_run.log`; dùng `TAIL` hoặc `SLICE` để đọc. Khi kiểm chứng thất bại, sửa lỗi theo kết quả ở lượt sau.
+- `@@@UPDATE_GRAFT@@@` đến `@@@END@@@` là khối cuối của lượt có ghi tệp, ngay trước `@@@DONE@@@` nếu kết thúc. Dùng các tiêu đề `## [SPEC]`, `## [CONTRACTS]`, `## [PITFALLS]`, `## [PLAN]`, `## [TRACE]` và `## [ANCHOR]` cho những mục cần sửa. Giữ thông tin còn đúng và để GRAFT quản lý danh sách tệp.
+- `@@@DONE@@@` đứng cuối, sau khi các bước trong `[PLAN]` đều là `[x]` và kiểm chứng hoàn tất. Dùng `[->]` cho bước đang làm và `[ ]` cho bước chưa làm.
 
 Ví dụ một lượt đọc:
 
@@ -40,31 +31,33 @@ Ví dụ một lượt đọc:
 ````
 `````
 
-Ví dụ cú pháp các hành động sửa và bàn giao:
+## [SPEC] Project Goal & Constraints
 
-`````text
-````text
-@@@WRITE: relative/path.py@@@
-def greet():
-    return "hello"
-@@@END@@@
-@@@PATCH: relative/path.py@@@
-@@@SEARCH@@@
-    return "hello"
-@@@REPLACE@@@
-    return "hello, GRAFT"
-@@@END@@@
-@@@RUN@@@
-py -m unittest discover
-@@@END@@@
-@@@STATE@@@
-## 1. Tổng quan dự án
-Ứng dụng minh họa lời chào.
-## 3. Kiến trúc & Ghi chú kỹ thuật
-- `relative/path.py` cung cấp hàm `greet()`.
-## 4. Tiến độ & Bước tiếp theo
-- Đã bổ sung hàm chào. Bước tiếp theo là mở rộng kiểm thử.
-@@@END@@@
-@@@DONE@@@
-````
-`````
+- Goal: Chưa ghi nhận mục tiêu dự án.
+- Tech Stack: Chưa ghi nhận công nghệ.
+- Verify Command: Chưa cấu hình.
+- Host OS: Windows
+- Response Limit: <= 200 lines/turn
+
+## [CONTRACTS] Module Interfaces & Data Schemas
+
+Chưa ghi nhận giao diện hoặc sơ đồ dữ liệu.
+
+## [PITFALLS] Permanent Lessons & Constraints
+
+- Dùng `py` thay vì `python` trên Windows.
+- Dùng lệnh tương thích Windows. Tránh `rm -rf`, `&&` và `./` kiểu POSIX.
+- Lưu tệp văn bản bằng UTF-8 no-BOM.
+
+## [PLAN] Execution Roadmap
+
+Chưa có bước thực hiện.
+
+## [TRACE] Execution Log
+
+Chưa ghi nhận thay đổi hoặc kết quả kiểm chứng.
+
+## [ANCHOR] Current Turn Directive
+
+- Active Target: Chưa có tác vụ.
+- Next Action: Xác định yêu cầu và đọc các tệp liên quan.

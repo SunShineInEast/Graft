@@ -17,7 +17,7 @@ _PROVIDERS = {
         "hosts": ["gemini.google.com"],
         "editor": "rich-textarea [contenteditable=true], .ql-editor[contenteditable=true]",
         "send": "button.send-button, button[aria-label='Send message']",
-        "stop": "button.stop-button, button[aria-label='Stop response']",
+        "stop": "button.stop-button, button[aria-label='Stop response'], button[aria-label='Stop generating']",
         "responses": "model-response",
     },
     "chatgpt": {
@@ -110,6 +110,7 @@ class AutoDriver(BaseDriver):
 
     def _connect(self):
         hosts = _PROVIDERS[self.provider]["hosts"]
+        last_error = None
         for target in self._targets:
             if not isinstance(target, dict) or target.get("type") != "page":
                 continue
@@ -118,14 +119,20 @@ class AutoDriver(BaseDriver):
                 websocket = urlsplit(target["webSocketDebuggerUrl"])
                 valid_socket = (
                     websocket.scheme == "ws" and websocket.hostname in {"127.0.0.1", "localhost", "::1"}
+                    and websocket.username is None and websocket.password is None
                     and websocket.port == self.port and not websocket.query and not websocket.fragment
                     and re.fullmatch(r"/devtools/page/[a-zA-Z0-9_-]+", websocket.path)
                 )
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue
             if page.scheme == "https" and page.hostname in hosts and valid_socket:
-                self._connection = CDPConnection(self.port, websocket.path)
-                return
+                try:
+                    self._connection = CDPConnection(self.port, websocket.path)
+                    return
+                except CDPConnectionError as error:
+                    last_error = error
+        if last_error is not None:
+            raise last_error
         raise CDPConnectionError(f"No open {self.provider} tab with a loopback CDP WebSocket on port {self.port}")
 
     def _evaluate(self, body, prompt=None):
