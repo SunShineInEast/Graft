@@ -89,5 +89,5 @@ class SemiDriver(BaseDriver):
     def _set_config(self, key, value):
         saved = set_setting(key, value)
         print(f"Saved {key} = {json.dumps(saved, ensure_ascii=False)}")
-        if key == "mode" and saved != self.name:
-            print("The new mode applies to the next run.")
+        if key == "mode":
+            print(f"The next run will start in {saved} mode.")

@@ -29,7 +29,7 @@ def main():
     setter.add_argument("value")
     run = commands.add_parser("run", help="Run a bounded GRAFT conversation.")
     run.add_argument("request", help="Task to send to the AI.")
-    run.add_argument("--mock-response", type=Path, help="Read the reply from a UTF-8 file.")
+    run.add_argument("--mock-response", type=Path, help="Use a UTF-8 test reply in either mode.")
     run.add_argument("--max-turns", type=int, default=5, help="Maximum number of turns (default: 5).")
     args = parser.parse_args()
     project_dir = Path(__file__).resolve().parents[1]
