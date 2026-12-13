@@ -5,11 +5,12 @@ import time
 
 from core.config import ConfigError, load_settings
 from drivers.base import BaseDriver
-from drivers.cdp import CDP_COMMAND_TIMEOUT, CDPConnection, CDPConnectionError, browser_connection, debugger_path, page_targets
+from drivers.cdp import (CDP_EVALUATE_TIMEOUT, CDPConnection, CDPConnectionError, CDPTimeoutError,
+                         browser_connection, close_page_if_unchanged, debugger_path, page_targets)
 from drivers.composer import (CHATGPT_CLICK_SEND, CHATGPT_EDITORS, CHATGPT_ENTER_STATUS, CHATGPT_FOCUSED,
                               CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD,
                               UPLOAD_READY_TO_SEND, locate_chatgpt, prepare_composer)
-from drivers.targets import PROVIDER_PAGES, matches_provider
+from drivers.targets import PROVIDER_PAGES, duplicate_provider_tabs, matches_provider
 
 
 _PROVIDERS = {
@@ -47,7 +48,32 @@ _READ_RESPONSE = """
             busy: Boolean(document.querySelector(provider.stop))};
 """
 
-_READ_CHATGPT_RESPONSE = """
+_CHATGPT_INTERRUPTION = """
+    function interruption() {
+        const buttons = Array.from(document.querySelectorAll('button, [role="button"]'))
+            .filter(button => button.getClientRects().length && getComputedStyle(button).visibility === 'visible');
+        const label = button => [button.innerText, button.getAttribute('aria-label'),
+            button.getAttribute('data-testid')].filter(Boolean).join(' ').trim();
+        const continueButton = buttons.find(button =>
+            /continue generating|continue-generating|tiếp tục tạo/i.test(label(button)));
+        if (continueButton) return {kind: 'continue', button: continueButton};
+        if (/which response do you prefer|bạn thích phản hồi nào/i.test(document.body?.innerText ?? '')) {
+            const choice = buttons.find(button => /prefer (this )?response|choose (this )?response|select (this )?response|response [ab12]|thích phản hồi này/i.test(label(button)));
+            return {kind: 'comparison', button: choice};
+        }
+        return null;
+    }
+"""
+
+_RESOLVE_CHATGPT_INTERRUPTION = _CHATGPT_INTERRUPTION + """
+    const current = interruption();
+    if (!current?.button || current.kind !== prompt || current.button.disabled ||
+        current.button.getAttribute('aria-disabled') === 'true') return false;
+    current.button.click();
+    return true;
+"""
+
+_READ_CHATGPT_RESPONSE = _CHATGPT_INTERRUPTION + """
     const replies = document.querySelectorAll(provider.responses);
     const last = replies[replies.length - 1];
     const blocks = last ? [...last.querySelectorAll('pre code')] : [];
@@ -64,7 +90,7 @@ _READ_CHATGPT_RESPONSE = """
         }
         if (!hasProse(last) || visible.trim() === (block.innerText ?? '').trim()) code = block.textContent ?? '';
     }
-    return {count: replies.length, text: visible || code, code,
+    return {count: replies.length, text: visible || code, code, interruption: interruption()?.kind ?? '',
             busy: Boolean(document.querySelector(provider.stop))};
 """
 
@@ -79,7 +105,7 @@ _RESPONSE_STABLE_TIME = 2
 class AutoDriver(BaseDriver):
     name = "auto"
 
-    def __init__(self, *, target_id=None, excluded_targets=(), checkpoint=None, progress=None, clock=None):
+    def __init__(self, *, target_id=None, excluded_targets=(), checkpoint=None, progress=None, clock=None, deduplicate=False):
         settings = load_settings()
         self.port = settings["cdp_port"]
         self.provider = settings["provider"]
@@ -88,6 +114,7 @@ class AutoDriver(BaseDriver):
         if not isinstance(self.provider, str) or self.provider not in _PROVIDERS:
             raise ConfigError("provider must be 'gemini' or 'chatgpt'")
         self._connection = None
+        self._page_path = None
         self._targets = page_targets(self.port)
         self._target_id = target_id
         self._excluded_targets = excluded_targets
@@ -95,6 +122,7 @@ class AutoDriver(BaseDriver):
         self._progress = progress
         self._clock = clock if clock is not None else lambda: time.monotonic()
         self._images_pending = False
+        self._deduplicate = deduplicate
 
     def __enter__(self):
         return self
@@ -140,7 +168,11 @@ class AutoDriver(BaseDriver):
                 if not self._target_id:
                     with browser_connection(self.port) as browser:
                         browser.call("Target.activateTarget", targetId=target_id)
-                self._connection = CDPConnection(self.port, path)
+                        if self._deduplicate:
+                            for duplicate in duplicate_provider_tabs(page_targets(self.port), keep=target_id,
+                                                                     excluded=self._excluded_targets):
+                                close_page_if_unchanged(self.port, browser, duplicate)
+                self._open_page(path)
                 return
             except CDPConnectionError as error:
                 last_error = error
@@ -148,7 +180,18 @@ class AutoDriver(BaseDriver):
             raise last_error
         raise CDPConnectionError(f"No open {self.provider} tab with a loopback CDP WebSocket on port {self.port}")
 
-    def _evaluate(self, body, prompt=None, **options):
+    def _open_page(self, path):
+        connection = CDPConnection(self.port, path)
+        try:
+            if not self._target_id:
+                connection.call("Page.bringToFront")
+        except BaseException:
+            connection.close()
+            raise
+        self._connection = connection
+        self._page_path = path
+
+    def _evaluate(self, body, prompt=None, *, retry_timeout=False, **options):
         self._checkpoint()
         if self._connection is None:
             self._connect()
@@ -158,8 +201,19 @@ class AutoDriver(BaseDriver):
                 return {{graftError: 'The CDP tab navigated away from the configured provider'}};
             {body}
         }})({provider}, {json.dumps(prompt)})"""
-        response = self._connection.call("Runtime.evaluate", expression=script, awaitPromise=False,
-                                         returnByValue=True, **options)
+        params = {"expression": script, "awaitPromise": False, "returnByValue": True, **options}
+        try:
+            response = self._connection.call("Runtime.evaluate", **params)
+        except CDPTimeoutError:
+            if not retry_timeout or self._page_path is None:
+                raise
+            if self._progress is not None:
+                self._progress(f"{self.provider} DOM check timed out; retrying once")
+            self.close()
+            time.sleep(0.8)
+            self._checkpoint()
+            self._open_page(self._page_path)
+            response = self._connection.call("Runtime.evaluate", **params)
         if not isinstance(response, dict) or "exceptionDetails" in response:
             raise CDPConnectionError("CDP could not access the chat page")
         result = response.get("result")
@@ -178,6 +232,7 @@ class AutoDriver(BaseDriver):
             or not isinstance(response.get("text"), str)
             or type(response.get("busy")) is not bool
             or not isinstance(response.get("code", ""), str)
+            or not isinstance(response.get("interruption", ""), str)
         ):
             raise CDPConnectionError("CDP returned an invalid chat response")
         return response
@@ -186,13 +241,13 @@ class AutoDriver(BaseDriver):
         return _READ_CHATGPT_RESPONSE if self.provider == "chatgpt" else _READ_RESPONSE
 
     def _read_response(self, **options):
-        return self._validate_response(self._evaluate(self._response_script(), **options))
+        return self._validate_response(self._evaluate(self._response_script(), retry_timeout=True, **options))
 
-    def _poll_composer(self, script, timeout):
+    def _poll_composer(self, script, timeout, *, retry_timeout=False):
         deadline = self._clock() + timeout
         result = {"ready": False, "reason": "the composer did not respond"}
         while (remaining := deadline - self._clock()) > 0:
-            sample = self._evaluate(script, response_timeout=min(remaining, CDP_COMMAND_TIMEOUT))
+            sample = self._evaluate(script, retry_timeout=retry_timeout)
             if not isinstance(sample, dict) or type(sample.get("ready")) is not bool:
                 raise CDPConnectionError("CDP returned an invalid composer status")
             result = sample
@@ -223,21 +278,21 @@ class AutoDriver(BaseDriver):
         raise CDPConnectionError(f"Could not find the image upload input for {self.provider}")
 
     def _send_chatgpt(self, prompt):
-        ready = self._poll_composer(locate_chatgpt(self._response_script()), _READY_TIMEOUT)
+        ready = self._poll_composer(locate_chatgpt(self._response_script()), _READY_TIMEOUT, retry_timeout=True)
         if not ready["ready"]:
             raise CDPConnectionError(f"ChatGPT composer was not ready: {ready.get('reason')}")
         self._baseline = self._validate_response(ready.get("baseline"))
         self._connection.click(ready["x"], ready["y"])
-        if self._evaluate(CHATGPT_FOCUSED) is not True:
+        if self._evaluate(CHATGPT_FOCUSED, retry_timeout=True) is not True:
             raise CDPConnectionError("ChatGPT composer did not receive focus")
         if ready.get("draft"):
             self._connection.key("a", "KeyA", 65, modifiers=2)
             self._connection.key("Backspace", "Backspace", 8)
         self._connection.call("Input.insertText", text=prompt)
-        if self._images_pending and not self._poll_composer(UPLOAD_READY_TO_SEND, 15)["ready"]:
+        if self._images_pending and not self._poll_composer(UPLOAD_READY_TO_SEND, 15, retry_timeout=True)["ready"]:
             raise CDPConnectionError("ChatGPT did not finish preparing the image attachment")
         self._connection.key("Enter", "Enter", 13)
-        if not self._poll_composer(CHATGPT_ENTER_STATUS, _SEND_TIMEOUT)["ready"]:
+        if not self._poll_composer(CHATGPT_ENTER_STATUS, _SEND_TIMEOUT, retry_timeout=True)["ready"]:
             submitted = self._poll_composer(CHATGPT_CLICK_SEND, _SEND_TIMEOUT)
             if not submitted["ready"]:
                 raise CDPConnectionError(f"Could not send the ChatGPT prompt: {submitted.get('reason')}")
@@ -250,7 +305,7 @@ class AutoDriver(BaseDriver):
             finally:
                 self._images_pending = False
             return
-        prepared = self._poll_composer(prepare_composer(self._response_script()), _READY_TIMEOUT)
+        prepared = self._poll_composer(prepare_composer(self._response_script()), _READY_TIMEOUT, retry_timeout=True)
         if not prepared["ready"]:
             raise CDPConnectionError(f"{self.provider} composer was not ready within 5 seconds: {prepared.get('reason')}")
         self._baseline = self._validate_response(prepared.get("baseline"))
@@ -274,37 +329,37 @@ class AutoDriver(BaseDriver):
         started = self._clock()
         deadline = started + _RESPONSE_TIMEOUT
         previous = None
+        handled = None
         changed = started
-        displayed = -1
-        try:
-            while (now := self._clock()) < deadline:
-                elapsed = int(now - started)
-                if elapsed != displayed:
-                    status = f"[AUTO | {self.provider.upper()}] Waiting for response... {elapsed}s"
-                    if self._progress is None:
-                        print("\r" + status, end="", flush=True)
-                    else:
-                        self._progress(status)
-                    displayed = elapsed
-                reply = self._read_response(response_timeout=min(CDP_COMMAND_TIMEOUT, deadline - now))
-                now = self._clock()
-                new_reply = reply["count"] > self._baseline["count"]
-                complete = not reply["busy"] and bool(reply["text"].strip())
-                if self.provider == "chatgpt":
+        report = self._progress if self._progress is not None else print
+        report(f"Waiting for {self.provider} response...")
+        while (now := self._clock()) < deadline:
+            reply = self._read_response(response_timeout=min(CDP_EVALUATE_TIMEOUT, deadline - now))
+            now = self._clock()
+            new_reply = reply["count"] > self._baseline["count"]
+            complete = not reply["busy"] and bool(reply["text"].strip())
+            if self.provider == "chatgpt":
+                interruption = reply.get("interruption")
+                if interruption in {"continue", "comparison"} and (new_reply or interruption == "comparison"):
+                    marker = (interruption, reply["count"], reply["text"])
+                    if marker != handled and self._evaluate(_RESOLVE_CHATGPT_INTERRUPTION, interruption):
+                        handled = marker
+                    previous = None
+                else:
+                    handled = None
                     snapshot = (reply["count"], reply["text"], reply.get("code")) if new_reply and complete else None
                     if snapshot is not None and snapshot == previous:
+                        report(f"Response received in {now - started:.1f}s")
                         return reply.get("code") or reply["text"]
                     previous = snapshot
-                else:
-                    snapshot = (reply["count"], reply["text"])
-                    if snapshot != previous or reply["busy"]:
-                        changed = now
-                        previous = snapshot
-                    fresh = new_reply or reply["text"] != self._baseline["text"]
-                    if fresh and complete and now - changed >= _RESPONSE_STABLE_TIME:
-                        return reply["text"]
-                time.sleep(max(0, min(_RESPONSE_INTERVAL, deadline - now)))
-        finally:
-            if self._progress is None:
-                print(flush=True)
+            else:
+                snapshot = (reply["count"], reply["text"])
+                if snapshot != previous or reply["busy"]:
+                    changed = now
+                    previous = snapshot
+                fresh = new_reply or reply["text"] != self._baseline["text"]
+                if fresh and complete and now - changed >= _RESPONSE_STABLE_TIME:
+                    report(f"Response received in {now - started:.1f}s")
+                    return reply["text"]
+            time.sleep(max(0, min(_RESPONSE_INTERVAL, deadline - now)))
         raise CDPConnectionError(f"Timed out waiting for a new {self.provider} reply")

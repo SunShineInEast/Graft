@@ -14,10 +14,14 @@ def approve_run(command, assume_yes, log, *, broker=None, control=None):
         reply = broker.ask("approval", message, control)
     else:
         print(message)
-        try:
-            reply = input("[n/y/a] ").strip().lower()
-        except EOFError:
-            reply = "n"
+        while True:
+            try:
+                reply = input("[n/y/a] ").strip().lower()
+            except EOFError:
+                reply = "n"
+            if reply in {"", "n", "d", "deny", "y", "accept", "a", "always"}:
+                break
+            print("Reply n/d to deny, y to accept once, or a to always allow.")
     if reply in {"a", "always"}:
         def add(commands):
             if command not in commands:

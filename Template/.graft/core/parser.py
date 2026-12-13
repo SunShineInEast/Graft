@@ -4,7 +4,7 @@ import re
 import shlex
 
 
-_KINDS = "TREE|READ|SLICE|TAIL|FIND|WRITE|PATCH|RUN|STATE|UPDATE_GRAFT|DONE"
+_KINDS = "TREE|READ|SLICE|TAIL|FIND|WRITE|PATCH|RUN|STATE|UPDATE_GRAFT|SAY|ASK|DONE"
 _START = re.compile(rf"(@@@|<<<)({_KINDS}|SEARCH|REPLACE|END)\b")
 _FENCE = re.compile(r"(\x60{3,4})(?:[ \t]*[\w+.-]+)?[ \t]*")
 _MAX_RESPONSE_LINES = 200
@@ -114,8 +114,8 @@ def parse_response(response, *, enforce_workflow=False):
         start = _START.match(tag)
         if not start:
             continue
-        if actions and actions[-1]["type"] == "DONE":
-            raise ParseError(f"Line {index}: DONE must be the final action")
+        if actions and actions[-1]["type"] in {"ASK", "DONE"}:
+            raise ParseError(f"Line {index}: {actions[-1]['type']} must be the final action")
         prefix, kind = start.groups()
         suffix = "@@@" if prefix == "@@@" else ">>>"
         end = f"{prefix}END{suffix}"
@@ -148,13 +148,13 @@ def parse_response(response, *, enforce_workflow=False):
             if kind == "RUN":
                 action["command"] = content.strip()
             else:
-                action = {"type": "UPDATE_GRAFT", "content": content}
+                action = {"type": "UPDATE_GRAFT" if kind == "STATE" else kind, "content": content}
         actions.append(action)
 
     if not actions:
         raise ParseError("The response contains no GRAFT actions")
     if enforce_workflow and modern_write:
-        work = actions[:-1] if actions[-1]["type"] == "DONE" else actions
+        work = [action for action in actions if action["type"] not in {"SAY", "ASK", "DONE"}]
         if work[-1]["type"] != "UPDATE_GRAFT" or sum(action["type"] == "UPDATE_GRAFT" for action in work) != 1:
-            raise ParseError("A write turn must end with one UPDATE_GRAFT block before optional DONE")
+            raise ParseError("A write turn must end with one UPDATE_GRAFT block before optional SAY, ASK or DONE")
     return actions

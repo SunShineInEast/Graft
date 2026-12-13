@@ -23,6 +23,8 @@ from drivers.semi import SemiDriver
 
 def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=None):
     log = commands.log.write if commands is not None else lambda message: None
+    dump = commands.log.dump if commands is not None else lambda message: None
+    notify = commands.notify if commands is not None else print
     try:
         actions = parse_response(response, enforce_workflow=True)
         for action in actions:
@@ -36,7 +38,9 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
         if control is not None:
             control.checkpoint()
         kind = action["type"]
-        log(f"[{kind}] {json.dumps(action, ensure_ascii=False)}")
+        target = action.get("path") or action.get("command")
+        log(f"[{kind}]" + (f" {target!r}" if target else ""))
+        dump(json.dumps(action, ensure_ascii=False))
         if kind == "DONE":
             return reports, True
         if kind == "RUN":
@@ -47,7 +51,7 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
             if approved:
                 if control is not None:
                     control.checkpoint()
-                result = _run_logged(project_dir, kind, command, control=control, log=log if commands is not None else None)
+                result = _run_logged(project_dir, kind, command, control=control, log=dump if commands is not None else None)
                 reports.append({**action, **result, "ok": result["exit_code"] == 0})
             else:
                 reports.append({**action, "ok": False, "skipped": True, "error": "RUN was declined"})
@@ -61,9 +65,26 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
                 reports.append({"type": kind, "ok": True})
             except (StateError, OSError, UnicodeError) as error:
                 reports.append({"type": kind, "ok": False, "error": str(error)})
+        elif kind == "SAY":
+            notify(action["content"])
+            reports.append({**action, "ok": True})
+        elif kind == "ASK":
+            question = action["content"]
+            if control is not None and commands is not None and commands.broker is not None:
+                answer = commands.broker.ask("ask", question + "\nType your answer, or /cancel.", control)
+            else:
+                notify(question)
+                try:
+                    answer = input("Answer > ")
+                except EOFError as error:
+                    raise UserQuit from error
+            reports.append({**action, "answer": answer, "ok": True})
         else:
             reports.append(apply_file_action(project_dir, action))
-        log(json.dumps(reports[-1], ensure_ascii=False))
+        result = reports[-1]
+        log(f"[{kind}] {'OK' if result['ok'] else 'Failed or declined'}"
+            + (f" (exit {result['exit_code']})" if "exit_code" in result else ""))
+        dump(json.dumps(result, ensure_ascii=False))
     return reports, False
 
 
@@ -76,7 +97,7 @@ def _run_logged(project_dir, kind, command, *, control=None, log=None):
     return result
 
 
-def _verify_changes(project_dir, reports, *, control=None, log=None):
+def _verify_changes(project_dir, reports, *, control=None, log=None, dump=None):
     if not any(report["ok"] and report["type"] in {"WRITE", "PATCH"} for report in reports):
         return None
     settings = load_settings()
@@ -87,14 +108,19 @@ def _verify_changes(project_dir, reports, *, control=None, log=None):
         control.checkpoint()
     if log is not None:
         log(f"[VERIFY] {command!r}")
-    result = _run_logged(project_dir, "VERIFY", command, control=control, log=log)
+    result = _run_logged(project_dir, "VERIFY", command, control=control, log=dump)
+    if log is not None:
+        log(f"[VERIFY] Exit {result['exit_code']}")
     return {"type": "VERIFY", "command": command, **result, "ok": result["exit_code"] == 0}
 
 
 def _fallback(project_dir, mock_response, commands, error, control=None):
     warning = f"Warning: {error}. Falling back to semi for this session."
     commands.log.write(warning)
-    print(warning, file=sys.stderr)
+    if control is None:
+        print(warning, file=sys.stderr)
+    else:
+        commands.notify(warning)
     return SemiDriver(project_dir, mock_response, commands=commands, control=control)
 
 
@@ -105,20 +131,21 @@ def _select_driver(project_dir, mock_response, commands, connections, control=No
     if mode != "auto":
         raise ConfigError("mode must be 'semi' or 'auto'")
 
-    print("mode: auto", flush=True)
+    commands.notify("mode: auto")
     try:
         commands.browser.ensure_browser_running()
         auto = connections.enter_context(AutoDriver(excluded_targets=commands.browser.side_targets,
                                                     checkpoint=control.checkpoint if control else None,
-                                                    progress=commands.log.write if control else None,
+                                                    progress=commands.log.write,
+                                                    deduplicate=commands.browser.owns_port(load_settings()["cdp_port"]),
                                                     clock=control.clock if control else None))
     except (BrowserError, CDPConnectionError) as error:
         return _fallback(project_dir, mock_response, commands, error, control)
 
     if mock_response is not None:
-        print("CDP is reachable. Using the mock response without submitting a prompt.")
+        commands.notify("CDP is reachable. Using the mock response without submitting a prompt.")
         return SemiDriver(project_dir, mock_response, commands=commands, control=control)
-    print(f"[AUTO | {provider.upper()}]")
+    commands.notify(f"[AUTO | {provider.upper()}]")
     return auto
 
 
@@ -183,18 +210,25 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             driver, response = _exchange(driver, prompt, project_dir, mock_response, commands, connections,
                                          control=control, images=images if turn == 1 else ())
         except UserQuit:
-            print("GRAFT run stopped by user.")
+            commands.notify("GRAFT run stopped by user.")
             return 0
 
-        commands.log.write(f"Turn {turn} response:\n{response}")
-        reports, done = _apply_actions(project_dir, response, commands.assume_yes, commands=commands, control=control)
-        verification = _verify_changes(project_dir, reports, control=control, log=commands.log.write)
+        commands.log.write(f"Turn {turn} response received")
+        commands.log.dump(response)
+        try:
+            reports, done = _apply_actions(project_dir, response, commands.assume_yes, commands=commands, control=control)
+        except UserQuit:
+            commands.notify("GRAFT run stopped by user.")
+            return 0
+        only_say = bool(reports) and all(report["type"] == "SAY" and report["ok"] for report in reports)
+        done = done or only_say
+        verification = _verify_changes(project_dir, reports, control=control, log=commands.log.write, dump=commands.log.dump)
         if verification is not None:
             reports.append(verification)
             failed_verification = None if verification["ok"] else verification
         waiting_for_read = any(report["type"] in INSPECTIONS for report in reports)
         denied_run = any(report["type"] == "RUN" and report.get("skipped") for report in reports)
-        open_plan = done and has_open_plan(project_dir)
+        open_plan = done and not only_say and has_open_plan(project_dir)
         if done and failed_verification is not None:
             reports.append({"type": "DONE", "ok": False, "error": "Fix the verification failure before DONE"})
         elif done and waiting_for_read:
@@ -216,9 +250,10 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             log.write("\n")
         previous = json.dumps(reports, ensure_ascii=False, indent=2)
         summary = f"Turn {turn} ({log_path.relative_to(project_dir)})\n{previous}"
-        commands.log.write(summary)
-        if control is None:
-            print(summary)
+        commands.log.write(f"Turn {turn} recorded ({log_path.relative_to(project_dir)})")
+        commands.log.dump(previous)
+        if control is None and not only_say:
+            commands.notify(summary)
         if failed_verification is not None and verification is None:
             previous += "\n\n## Unresolved verification failure\n\n"
             previous += json.dumps(failed_verification, ensure_ascii=False, indent=2)
@@ -228,5 +263,5 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
 
     sync_project_tree(project_dir)
     reason = "with an unresolved verification failure" if failed_verification is not None else "before DONE"
-    print(f"Reached the limit of {max_turns} turn(s) {reason}.")
+    commands.notify(f"Reached the limit of {max_turns} turn(s) {reason}.")
     return 1

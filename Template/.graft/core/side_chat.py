@@ -42,13 +42,14 @@ def answer_btw(commands, question, control):
                     response = driver.receive_response()
         except (BrowserError, CDPConnectionError) as error:
             commands.log.write(f"[BTW] CDP fallback: {error}")
-            print(f"Warning: GRAFT-BTW is using the clipboard: {error}")
+            commands.notify(f"Warning: GRAFT-BTW is using the clipboard: {error}")
             response = _clipboard_answer(commands, prompt, images, control)
     else:
         response = _clipboard_answer(commands, prompt, images, control)
 
-    commands.log.write(f"[GRAFT-BTW] {response}")
-    print(f"\n[GRAFT-BTW]\n{response}", flush=True)
+    commands.log.write("[GRAFT-BTW] Answer delivered")
+    commands.log.dump(response)
+    commands.notify(f"[GRAFT-BTW]\n{response}")
 
 
 def _clipboard_answer(commands, prompt, images, control):

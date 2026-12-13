@@ -17,7 +17,12 @@ class CDPConnectionError(RuntimeError):
     """CDP is unavailable or can no longer control the selected tab."""
 
 
+class CDPTimeoutError(CDPConnectionError):
+    """A specific CDP request did not finish before its deadline."""
+
+
 CDP_COMMAND_TIMEOUT = 4
+CDP_EVALUATE_TIMEOUT = 8
 _SOCKET_POLL = 0.2
 _MAX_MESSAGE = 8 * 1024 * 1024
 _WEBSOCKET_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -67,6 +72,17 @@ def browser_connection(port):
     except (AttributeError, TypeError, ValueError, KeyError) as error:
         raise CDPConnectionError("CDP discovery did not return a valid browser WebSocket") from error
     return CDPConnection(port, path)
+
+
+def close_page_if_unchanged(port, browser, tab):
+    target, url = tab["id"], tab["url"]
+    if not any(item.get("id") == target and item.get("url") == url for item in page_targets(port)):
+        return
+    try:
+        browser.call("Target.closeTarget", targetId=target)
+    except CDPConnectionError:
+        if any(item.get("id") == target and item.get("url") == url for item in page_targets(port)):
+            raise
 
 
 class CDPConnection:
@@ -223,10 +239,11 @@ class CDPConnection:
                 return json.loads(message.decode("utf-8"))
             fragmented = True
 
-    def call(self, method, *, response_timeout=CDP_COMMAND_TIMEOUT, **params):
+    def call(self, method, *, response_timeout=None, **params):
         if self._socket is None:
             raise CDPConnectionError(f"{method}: CDP WebSocket is closed")
-        deadline = time.monotonic() + min(response_timeout, CDP_COMMAND_TIMEOUT)
+        limit = CDP_EVALUATE_TIMEOUT if method == "Runtime.evaluate" else CDP_COMMAND_TIMEOUT
+        deadline = time.monotonic() + (limit if response_timeout is None else min(response_timeout, limit))
         self._next_id += 1
         request_id = self._next_id
         payload = json.dumps({"id": request_id, "method": method, "params": params}).encode("utf-8")
@@ -244,6 +261,9 @@ class CDPConnection:
                     raise CDPConnectionError(f"{method}: {response['error']}")
                 return response["result"]
             raise TimeoutError("CDP timed out")
+        except TimeoutError as error:
+            self.close()
+            raise CDPTimeoutError(f"{method}: {error}") from error
         except (OSError, ValueError, KeyError) as error:
             self.close()
             raise CDPConnectionError(f"{method}: {error}") from error

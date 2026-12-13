@@ -33,12 +33,12 @@ class Repl:
             if self.side and self.side.running:
                 print("GRAFT-BTW is already running.")
             else:
-                self.side = Job("BTW", lambda control: answer_btw(commands, text, control), commands.log)
+                self.side = Job("BTW", lambda control: answer_btw(commands, text, control), commands.log, notify=commands.notify)
         elif verb == "run":
             if self.direct and self.direct.running:
                 print("A direct RUN command is already running.")
             else:
-                self.direct = Job("RUN", lambda control: self._direct_run(text, control), commands.log)
+                self.direct = Job("RUN", lambda control: self._direct_run(text, control), commands.log, notify=commands.notify)
         elif verb in {"steer", "pause", "resume", "cancel"}:
             self._control(verb, text)
         elif verb == "tree" and not text:
@@ -51,7 +51,7 @@ class Repl:
             if self.main and self.main.running:
                 print("A task is already running. Use steer to add instructions.")
             else:
-                self.main = Job("Task", lambda control: self.run_task(line, control), commands.log)
+                self.main = Job("Task", lambda control: self.run_task(line, control), commands.log, notify=commands.notify)
 
     def _control(self, verb, text):
         if not self.main or not self.main.running:
@@ -71,11 +71,11 @@ class Repl:
     def _direct_run(self, command, control):
         self.commands.log.write(f"[DIRECT RUN] {command!r}")
         result = run_command(self.commands.project_dir, command, control=control,
-                             emit=lambda name, text: self.commands.log.write(f"[DIRECT RUN {name}] {text}"))
-        self.commands.log.write(f"[DIRECT RUN] exit {result['exit_code']}\n{result['stdout']}{result['stderr']}")
+                             emit=lambda name, text: self.commands.log.dump(f"[DIRECT RUN {name}] {text}"))
+        self.commands.log.write(f"[DIRECT RUN] exit {result['exit_code']}")
         for key in ("stdout", "stderr"):
             if result[key]:
-                print(result[key], end="" if result[key].endswith("\n") else "\n", flush=True)
+                self.commands.notify(result[key])
         return result["exit_code"]
 
     def _inspect(self, action):
@@ -103,7 +103,7 @@ class Repl:
 
 
 def run_repl(commands, run_task, *, no_log_window=False):
-    commands.broker = ConsoleBroker()
+    commands.broker = ConsoleBroker(commands.terminal)
     repl = Repl(commands, run_task)
     try:
         commands.banner()
@@ -115,7 +115,7 @@ def run_repl(commands, run_task, *, no_log_window=False):
         commands.prepare_browser()
         while True:
             try:
-                repl.dispatch(input("GRAFT > ").strip())
+                repl.dispatch(commands.terminal.read_line())
             except (EOFError, UserQuit):
                 return 0
             except KeyboardInterrupt:
@@ -126,4 +126,7 @@ def run_repl(commands, run_task, *, no_log_window=False):
                 print(f"graft: error: {error}")
     finally:
         repl.close()
-        commands.log.close()
+        try:
+            commands.log.close()
+        finally:
+            commands.terminal.close()

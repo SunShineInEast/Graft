@@ -1,6 +1,7 @@
 """Exchange prompts and responses through the Windows clipboard or a mock file."""
 
 import subprocess
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -41,7 +42,7 @@ class SemiDriver(BaseDriver):
     def send_prompt(self, prompt):
         self.prompt = prompt
         self.settings = driver_settings()
-        print(f"[SEMI | {self.settings[1].upper()}]")
+        self.commands.notify(f"[SEMI | {self.settings[1].upper()}]")
         if self.mock_response is not None:
             return
         result = subprocess.run(
@@ -51,10 +52,17 @@ class SemiDriver(BaseDriver):
             detail = result.stderr.decode("utf-8", errors="replace").strip()
             raise OSError(f"clip.exe failed (exit {result.returncode}): {detail}")
         suffix = "\nAttach these images manually: " + ", ".join(map(str, self.images)) if self.images else ""
-        print(f"[{self.label}] Prompt copied. Paste it into the AI, then copy the AI response.{suffix}")
+        self.commands.notify(f"[{self.label}] Prompt copied. Paste it into the AI, then copy the AI response.{suffix}")
         self.images = []
 
     def receive_response(self):
+        started = time.monotonic()
+        self.commands.log.write(f"Waiting for {self.settings[1]} response...")
+        response = self._receive_response()
+        self.commands.log.write(f"Response received in {time.monotonic() - started:.1f}s")
+        return response
+
+    def _receive_response(self):
         if self.mock_response is not None:
             return self.mock_response.read_text(encoding="utf-8").removeprefix("\ufeff")
 
@@ -71,7 +79,7 @@ class SemiDriver(BaseDriver):
                     raise UserQuit from error
             if shortcut:
                 if not self.commands.dispatch(shortcut):
-                    print("Type help for commands or press Enter to read the clipboard.")
+                    self.commands.notify("Type help for commands or press Enter to read the clipboard.")
                 if driver_settings() != self.settings:
                     raise DriverSettingsChanged
                 continue
@@ -81,10 +89,10 @@ class SemiDriver(BaseDriver):
                 capture_output=True, encoding="utf-8", errors="replace",
             )
             if result.returncode:
-                print(f"Could not read the clipboard: {result.stderr.strip()}")
+                self.commands.notify(f"Could not read the clipboard: {result.stderr.strip()}")
                 continue
             response = result.stdout.removeprefix("\ufeff")
             if not response.strip() or response.strip() == self.prompt.strip():
-                print("Copy the AI response to the clipboard before continuing.")
+                self.commands.notify("Copy the AI response to the clipboard before continuing.")
                 continue
             return response

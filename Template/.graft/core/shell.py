@@ -7,6 +7,7 @@ from threading import Lock
 
 from core.config import ConfigError, change_allowlist, format_status, get_setting, load_settings, set_setting
 from core.log_viewer import LiveLog
+from core.terminal import Terminal
 from drivers.auto import AutoDriver, CDPConnectionError
 from drivers.browser import BrowserError, BrowserManager
 from drivers.targets import PROVIDER_PAGES
@@ -15,6 +16,7 @@ from drivers.targets import PROVIDER_PAGES
 _HELP = """Commands (optional leading /)
   help, status, show (or login), hide, tile, rotate, clear, exit, quit
   refresh (or reload), refresh log, newchat
+  log clear (or clear log), log clean (or strip), log tail [N], log copy
   btw <question>, steer <instructions>, pause, resume, cancel
   run <command>, tree, read <file>, diff
   allowlist | allowlist remove <number> | allowlist clear
@@ -50,6 +52,8 @@ class ShellCommands:
         self.assume_yes = assume_yes
         self.browser = browser if browser is not None else BrowserManager(project_dir)
         self.log = LiveLog(project_dir)
+        self.terminal = Terminal()
+        self.browser.notify_warning = self._browser_warning
         self.broker = None
         self.auto_input = Lock()
 
@@ -63,17 +67,24 @@ class ShellCommands:
             else:
                 self._activate_when_idle()
 
+    def notify(self, message):
+        self.terminal.notify(message)
+
+    def _browser_warning(self, message):
+        self.log.write(message)
+        self.notify(message)
+
     def _activate_when_idle(self):
         if self.auto_input.acquire(blocking=False):
             try:
-                self.activate_provider_tab(self.log.write)
+                self.activate_provider_tab(self.log.write, deduplicate=self.browser.owns_port(get_setting("cdp_port")))
             finally:
                 self.auto_input.release()
 
     @staticmethod
-    def activate_provider_tab(log=None):
+    def activate_provider_tab(log=None, *, deduplicate=False):
         try:
-            with AutoDriver() as driver:
+            with AutoDriver(deduplicate=deduplicate) as driver:
                 driver.activate_tab()
         except CDPConnectionError as error:
             message = f"Warning: Could not activate the provider tab: {error}"
@@ -99,11 +110,11 @@ class ShellCommands:
         command = command.lower()
         if command not in {"help", "status", "show", "login", "hide", "mode", "semi", "auto", "provider", "gemini", "chatgpt",
                            "config", "yes", "clear", "exit", "quit", "tile", "rotate", "refresh", "reload", "newchat",
-                           "allowlist"}:
+                           "allowlist", "log"}:
             return False
         try:
             self._run(command, args)
-        except (BrowserError, CDPConnectionError, ConfigError, OSError) as error:
+        except (BrowserError, CDPConnectionError, ConfigError, OSError, subprocess.SubprocessError, ValueError) as error:
             self.log.write(f"Warning: {error}")
             print(f"graft: error: {error}")
         return True
@@ -125,6 +136,8 @@ class ShellCommands:
             print(f"Window layout: {self.browser.rotate()}")
         elif command == "refresh" and args == ["log"]:
             self.log.open()
+        elif command == "log" or (command == "clear" and args == ["log"]):
+            self._manage_log(args if command == "log" else ["clear"])
         elif command in {"refresh", "reload", "newchat"} and not args:
             self._browser_page(command)
         elif command == "allowlist":
@@ -145,6 +158,22 @@ class ShellCommands:
         else:
             print(_HELP)
 
+    def _manage_log(self, args):
+        if args == ["clear"]:
+            self.log.clear()
+            self.notify("Live log cleared.")
+        elif args in (["clean"], ["strip"]):
+            self.log.clean()
+            self.notify("Live log cleaned.")
+        elif args == ["copy"]:
+            self.log.copy()
+            self.notify("Clean live log copied to the clipboard.")
+        elif args[:1] == ["tail"] and len(args) <= 2:
+            count = int(args[1]) if len(args) == 2 else 20
+            self.notify(self.log.tail(count) or "Live log is empty.")
+        else:
+            self.notify("Usage: log clear | clean | strip | tail [N] | copy")
+
     def _status(self):
         print(format_status(self.project_dir))
         settings = load_settings()
@@ -160,7 +189,8 @@ class ShellCommands:
 
     def _browser_page(self, command):
         self.browser.ensure_browser_running()
-        with self.auto_input, AutoDriver(excluded_targets=self.browser.side_targets) as driver:
+        with self.auto_input, AutoDriver(excluded_targets=self.browser.side_targets,
+                                        deduplicate=self.browser.owns_port(get_setting("cdp_port"))) as driver:
             if command == "newchat":
                 url = PROVIDER_PAGES[driver.provider][0] + ("/app" if driver.provider == "gemini" else "/")
                 result = driver.page_command("Page.navigate", url=url)

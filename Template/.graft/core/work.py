@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
+from core.terminal import Terminal
+
 
 class TaskCancelled(Exception):
     """A user cancelled a background operation."""
@@ -82,7 +84,8 @@ class ConsoleRequest:
 
 
 class ConsoleBroker:
-    def __init__(self):
+    def __init__(self, terminal=None):
+        self.terminal = terminal if terminal is not None else Terminal()
         self._lock = Lock()
         self._pending = deque()
         self.clipboard = Lock()
@@ -92,7 +95,7 @@ class ConsoleBroker:
         item = ConsoleRequest(kind, control)
         with self._lock:
             self._pending.append(item)
-            print(f"\n{message}", flush=True)
+            self.terminal.notify(message)
         try:
             while not item.done.wait(0.1):
                 control.check_cancelled()
@@ -105,21 +108,29 @@ class ConsoleBroker:
 
     def answer(self, line):
         choice = line.strip().removeprefix("/").lower()
-        kind = "approval" if choice in {"deny", "n", "d", "accept", "y", "always", "a"} else "clipboard"
-        if kind == "clipboard" and choice not in {"", "reply"}:
+        if line.strip().lower() in {"/cancel", "/exit", "/quit", "/resume", "/pause"}:
             return False
         with self._lock:
-            item = next((entry for entry in self._pending if entry.kind == kind and not entry.control.cancelled.is_set()), None)
+            pending = [entry for entry in self._pending if not entry.control.cancelled.is_set()]
+            item = next((entry for entry in pending if entry.kind != "clipboard"), None)
             if item is None:
-                return False
+                if choice not in {"", "reply"} or not pending:
+                    return False
+                item = pending[0]
+            if item.kind == "approval" and choice not in {"deny", "n", "d", "accept", "y", "always", "a", ""}:
+                self.terminal.notify("Reply n/d to deny, y to accept once, a to always allow, or /cancel.")
+                return True
+            if item.kind == "ask" and not line.strip():
+                self.terminal.notify("Enter a response to the question, or /cancel.")
+                return True
             self._pending.remove(item)
-            item.answer = choice
+            item.answer = line if item.kind == "ask" else choice
             item.done.set()
             return True
 
 
 class Job:
-    def __init__(self, label, operation, log):
+    def __init__(self, label, operation, log, *, notify=print):
         self.control = TaskControl()
 
         def work():
@@ -131,7 +142,7 @@ class Job:
             except Exception as error:
                 message = f"{label} failed: {error}"
             log.write(message)
-            print(f"\n{message}", flush=True)
+            notify(message)
 
         self.thread = Thread(target=work, name=f"graft-{label.lower()}")
         self.thread.start()

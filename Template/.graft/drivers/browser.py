@@ -13,8 +13,9 @@ from threading import RLock
 
 from core.config import load_settings
 from core.project_files import write_text_atomic
-from drivers.cdp import CDPConnection, CDPConnectionError, browser_connection, debugger_path, page_targets, read_cdp_json
-from drivers.targets import PROVIDER_PAGES, matches_provider
+from drivers.cdp import (CDPConnection, CDPConnectionError, browser_connection, close_page_if_unchanged,
+                         debugger_path, page_targets, read_cdp_json)
+from drivers.targets import PROVIDER_PAGES, duplicate_provider_tabs, matches_provider
 from drivers.windows import layout_edge_windows, loopback_listener_pids, place_edge_windows, process_identity
 
 
@@ -59,7 +60,7 @@ def edge_arguments(executable, port, profile, background):
     position = "-2400,100" if background else "100,100"
     return [str(executable), f"--remote-debugging-port={port}", "--remote-debugging-address=127.0.0.1",
             f"--user-data-dir={profile}", f"--window-position={position}", "--window-size=1280,800",
-            "--disable-features=CalculateNativeWinOcclusion", "--disable-background-timer-throttling",
+            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling", "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
             "--no-first-run", "--no-default-browser-check", "--disable-sync", "about:blank"]
 
@@ -127,10 +128,18 @@ class BrowserManager:
         self._layout = -1
         self.side_targets = set()
         self._lifecycle = RLock()
+        self.notify_warning = lambda message: print(message, file=sys.stderr)
 
     @property
     def owns_browser(self):
         return self._process is not None and self._process.poll() is None
+
+    def owns_port(self, port):
+        with self._lifecycle:
+            try:
+                return self.owns_browser and self._port == port and loopback_listener_pids(port) == {self._process.pid}
+            except OSError:
+                return False
 
     def _record_path(self, settings):
         profile = profile_directory(self._project_dir, settings["browser_profile_dir"])
@@ -233,15 +242,13 @@ class BrowserManager:
                 raise CDPConnectionError(f"CDP did not return a target ID for {provider}")
             created.add(target_id)
 
-        for tab in page_targets(self._port) if created else tabs:
+        tabs = page_targets(self._port) if created else tabs
+        for tab in duplicate_provider_tabs(sorted(tabs, key=lambda item: item.get("id") in created), excluded=self.side_targets):
+            close_page_if_unchanged(self._port, self._connection, tab)
+        for tab in tabs:
             target_id = tab.get("id")
             if tab.get("url") == "about:blank" and isinstance(target_id, str) and target_id and target_id not in created:
-                try:
-                    self._connection.call("Target.closeTarget", targetId=target_id)
-                except CDPConnectionError:
-                    if any(item.get("id") == target_id and item.get("url") == "about:blank"
-                           for item in page_targets(self._port)):
-                        raise
+                close_page_if_unchanged(self._port, self._connection, tab)
 
     @contextmanager
     def _managed_pid(self):
@@ -325,7 +332,7 @@ class BrowserManager:
                 with browser_connection(port) as connection:
                     connection.call("Target.closeTarget", targetId=target)
             except CDPConnectionError as error:
-                print(f"Warning: Could not close GRAFT-BTW: {error}", file=sys.stderr)
+                self.notify_warning(f"Warning: Could not close GRAFT-BTW: {error}")
             finally:
                 self.side_targets.discard(target)
 
@@ -363,4 +370,4 @@ class BrowserManager:
                 try:
                     _stop_owned_process(process)
                 except (OSError, BrowserError) as error:
-                    print(f"Warning: Could not close managed Edge: {error}", file=sys.stderr)
+                    self.notify_warning(f"Warning: Could not close managed Edge: {error}")
