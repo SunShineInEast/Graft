@@ -1,10 +1,11 @@
-"""Phase 1 command-line interface for GRAFT."""
+"""Command-line interface for GRAFT."""
 
 import argparse
 import json
 from pathlib import Path
 
-from core.config import ConfigError, get_setting, load_settings, set_setting
+from core.config import ConfigError, format_status, get_setting, load_settings, set_setting
+from core.session import run_session
 
 
 def _print_value(value):
@@ -26,23 +27,31 @@ def main():
     setter = actions.add_parser("set", help="Save a new value for one setting.")
     setter.add_argument("key")
     setter.add_argument("value")
+    run = commands.add_parser("run", help="Run a bounded GRAFT conversation.")
+    run.add_argument("request", help="Task to send to the AI.")
+    run.add_argument("--mock-response", type=Path, help="Read the reply from a UTF-8 file.")
+    run.add_argument("--max-turns", type=int, default=5, help="Maximum number of turns (default: 5).")
     args = parser.parse_args()
+    project_dir = Path(__file__).resolve().parents[1]
 
     try:
         if args.command == "status":
-            settings = load_settings()
-            print(f"project_dir: {Path(__file__).resolve().parents[1]}")
-            for key in ("mode", "provider", "cdp_port"):
-                print(f"{key}: {settings[key]}")
+            print(format_status(project_dir))
+        elif args.command == "run":
+            if args.max_turns < 1:
+                run.error("--max-turns must be at least 1")
+            return run_session(project_dir, args.request, args.mock_response, args.max_turns)
         elif args.action == "list":
             print(json.dumps(load_settings(), ensure_ascii=False, indent=2))
         elif args.action == "get":
             _print_value(get_setting(args.key))
         else:
             _print_value(set_setting(args.key, args.value))
-    except (ConfigError, OSError) as error:
+    except (ConfigError, OSError, UnicodeError) as error:
         parser.exit(1, f"graft: error: {error}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "\nGRAFT run interrupted.\n")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

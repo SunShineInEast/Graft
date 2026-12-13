@@ -64,6 +64,13 @@ def get_setting(key):
     return settings[key]
 
 
+def format_status(project_dir):
+    settings = load_settings()
+    fields = [f"project_dir: {project_dir}"]
+    fields.extend(f"{key}: {settings[key]}" for key in ("mode", "provider", "cdp_port"))
+    return "\n".join(fields)
+
+
 def _coerce(key, value):
     if key == "mode" and value not in ("semi", "auto"):
         raise ConfigError("mode must be 'semi' or 'auto'")
