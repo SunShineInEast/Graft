@@ -1,0 +1,7 @@
+{
+  "mode": "semi",
+  "provider": "gemini",
+  "cdp_port": 9222,
+  "auto_verify": false,
+  "verify_command": ""
+}
