@@ -14,8 +14,9 @@ from threading import RLock
 from core.config import load_settings
 from core.project_files import write_text_atomic
 from drivers.cdp import (CDPConnection, CDPConnectionError, browser_connection, close_page_if_unchanged,
-                         debugger_path, page_targets, read_cdp_json)
-from drivers.targets import PROVIDER_PAGES, duplicate_provider_tabs, matches_provider
+                         close_provider_tabs, debugger_path, page_targets, read_cdp_json)
+from drivers.provider_tabs import ordered_provider_tabs
+from drivers.targets import PROVIDER_PAGES, matches_provider
 from drivers.windows import layout_edge_windows, loopback_listener_pids, place_edge_windows, process_identity
 
 
@@ -134,13 +135,6 @@ class BrowserManager:
     def owns_browser(self):
         return self._process is not None and self._process.poll() is None
 
-    def owns_port(self, port):
-        with self._lifecycle:
-            try:
-                return self.owns_browser and self._port == port and loopback_listener_pids(port) == {self._process.pid}
-            except OSError:
-                return False
-
     def _record_path(self, settings):
         profile = profile_directory(self._project_dir, settings["browser_profile_dir"])
         return profile / f"graft-edge-{settings['cdp_port']}.json"
@@ -227,7 +221,8 @@ class BrowserManager:
         while True:
             tabs = page_targets(self._port)
             missing = [provider for provider in PROVIDER_PAGES
-                       if not any(matches_provider(tab.get("url"), provider) for tab in tabs)]
+                       if not any(tab.get("id") not in self.side_targets and matches_provider(tab.get("url"), provider)
+                                  for tab in tabs)]
             remaining = deadline - time.monotonic()
             if not missing or remaining <= 0:
                 break
@@ -243,8 +238,11 @@ class BrowserManager:
             created.add(target_id)
 
         tabs = page_targets(self._port) if created else tabs
-        for tab in duplicate_provider_tabs(sorted(tabs, key=lambda item: item.get("id") in created), excluded=self.side_targets):
-            close_page_if_unchanged(self._port, self._connection, tab)
+        for provider in PROVIDER_PAGES:
+            provider_tabs = ordered_provider_tabs(self._port, tabs, provider, excluded=self.side_targets)
+            if provider_tabs:
+                keeper, _ = provider_tabs[0]
+                close_provider_tabs(self._port, self._connection, provider, keep=keeper["id"], excluded=self.side_targets)
         for tab in tabs:
             target_id = tab.get("id")
             if tab.get("url") == "about:blank" and isinstance(target_id, str) and target_id and target_id not in created:

@@ -12,6 +12,8 @@ from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
+from drivers.targets import matches_provider
+
 
 class CDPConnectionError(RuntimeError):
     """CDP is unavailable or can no longer control the selected tab."""
@@ -19,6 +21,10 @@ class CDPConnectionError(RuntimeError):
 
 class CDPTimeoutError(CDPConnectionError):
     """A specific CDP request did not finish before its deadline."""
+
+
+class PromptSubmissionError(CDPConnectionError):
+    """Prompt submission failed or was ambiguous and must not be replayed automatically."""
 
 
 CDP_COMMAND_TIMEOUT = 4
@@ -74,15 +80,39 @@ def browser_connection(port):
     return CDPConnection(port, path)
 
 
-def close_page_if_unchanged(port, browser, tab):
+def close_page_if_unchanged(port, browser, tab, *, keeper=None):
     target, url = tab["id"], tab["url"]
-    if not any(item.get("id") == target and item.get("url") == url for item in page_targets(port)):
+    tabs = page_targets(port)
+    if keeper is not None:
+        keep, provider = keeper
+        if not any(item.get("id") == keep and matches_provider(item.get("url"), provider) for item in tabs):
+            raise CDPConnectionError(f"The selected {provider} tab is no longer open")
+    if not any(item.get("id") == target and item.get("url") == url for item in tabs):
         return
     try:
         browser.call("Target.closeTarget", targetId=target)
     except CDPConnectionError:
         if any(item.get("id") == target and item.get("url") == url for item in page_targets(port)):
             raise
+
+
+def close_provider_tabs(port, browser, provider, *, keep, excluded=()):
+    """Close same-provider pages only while the chosen page is still present."""
+    for attempt in range(4):
+        tabs = page_targets(port)
+        provider_tabs = [tab for tab in tabs if matches_provider(tab.get("url"), provider)]
+        if not any(tab.get("id") == keep for tab in provider_tabs):
+            raise CDPConnectionError(f"The selected {provider} tab is no longer open")
+        extras = [tab for tab in provider_tabs if isinstance(tab.get("id"), str) and tab["id"]
+                  and tab["id"] != keep and tab["id"] not in excluded]
+        if not extras:
+            return
+        if attempt == 3:
+            break
+        for tab in extras:
+            if tab["id"] not in excluded:
+                close_page_if_unchanged(port, browser, tab, keeper=(keep, provider))
+    raise CDPConnectionError(f"Could not leave a single {provider} tab open")
 
 
 class CDPConnection:

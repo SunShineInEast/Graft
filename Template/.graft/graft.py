@@ -9,6 +9,7 @@ from core.session import run_session
 from core.shell import ShellCommands, run_shell
 from core.state import StateError
 from drivers.browser import BrowserError, BrowserManager
+from drivers.cdp import PromptSubmissionError
 
 
 def _print_value(value):
@@ -84,7 +85,7 @@ def main():
             _print_value(set_setting(args.key, args.value))
             if args.key == "provider" and get_setting("mode") == "auto":
                 ShellCommands.activate_provider_tab()
-    except (BrowserError, ConfigError, StateError, OSError, UnicodeError) as error:
+    except (BrowserError, ConfigError, PromptSubmissionError, StateError, OSError, UnicodeError) as error:
         parser.exit(1, f"graft: error: {error}\n")
     except KeyboardInterrupt:
         parser.exit(130, "\nGRAFT run interrupted.\n")

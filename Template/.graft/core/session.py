@@ -18,6 +18,7 @@ from core.state import StateError, has_open_plan, parse_state_update, start_task
 from core.work import held
 from drivers.auto import AutoDriver, CDPConnectionError
 from drivers.browser import BrowserError
+from drivers.cdp import PromptSubmissionError
 from drivers.semi import SemiDriver
 
 
@@ -137,7 +138,6 @@ def _select_driver(project_dir, mock_response, commands, connections, control=No
         auto = connections.enter_context(AutoDriver(excluded_targets=commands.browser.side_targets,
                                                     checkpoint=control.checkpoint if control else None,
                                                     progress=commands.log.write,
-                                                    deduplicate=commands.browser.owns_port(load_settings()["cdp_port"]),
                                                     clock=control.clock if control else None))
     except (BrowserError, CDPConnectionError) as error:
         return _fallback(project_dir, mock_response, commands, error, control)
@@ -165,6 +165,8 @@ def _exchange(driver, prompt, project_dir, mock_response, commands, connections,
             return driver, driver.receive_response()
         except DriverSettingsChanged:
             driver = _select_driver(project_dir, mock_response, commands, connections, control)
+        except PromptSubmissionError:
+            raise
         except CDPConnectionError as error:
             driver.close()
             driver = _fallback(project_dir, mock_response, commands, error, control)

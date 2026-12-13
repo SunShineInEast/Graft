@@ -77,14 +77,14 @@ class ShellCommands:
     def _activate_when_idle(self):
         if self.auto_input.acquire(blocking=False):
             try:
-                self.activate_provider_tab(self.log.write, deduplicate=self.browser.owns_port(get_setting("cdp_port")))
+                self.activate_provider_tab(self.log.write, excluded_targets=self.browser.side_targets)
             finally:
                 self.auto_input.release()
 
     @staticmethod
-    def activate_provider_tab(log=None, *, deduplicate=False):
+    def activate_provider_tab(log=None, *, excluded_targets=()):
         try:
-            with AutoDriver(deduplicate=deduplicate) as driver:
+            with AutoDriver(excluded_targets=excluded_targets) as driver:
                 driver.activate_tab()
         except CDPConnectionError as error:
             message = f"Warning: Could not activate the provider tab: {error}"
@@ -189,8 +189,7 @@ class ShellCommands:
 
     def _browser_page(self, command):
         self.browser.ensure_browser_running()
-        with self.auto_input, AutoDriver(excluded_targets=self.browser.side_targets,
-                                        deduplicate=self.browser.owns_port(get_setting("cdp_port"))) as driver:
+        with self.auto_input, AutoDriver(excluded_targets=self.browser.side_targets) as driver:
             if command == "newchat":
                 url = PROVIDER_PAGES[driver.provider][0] + ("/app" if driver.provider == "gemini" else "/")
                 result = driver.page_command("Page.navigate", url=url)

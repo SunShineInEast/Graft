@@ -8,6 +8,11 @@ CHATGPT_EDITORS = (
     'form div.ProseMirror[contenteditable="true"]'
 )
 
+PROVIDER_EDITORS = {
+    "gemini": "rich-textarea [contenteditable=true], .ql-editor[contenteditable=true]",
+    "chatgpt": CHATGPT_EDITORS,
+}
+
 _EDITOR = """
     const visible = element => element && element.getClientRects().length > 0 &&
         getComputedStyle(element).visibility === 'visible';
@@ -110,10 +115,6 @@ _CLICK_SEND = """
 """
 
 CLICK_SEND = _EDITOR + _CLICK_SEND
-CHATGPT_CLICK_SEND = _EDITOR + """
-    // Enter may have succeeded between the last status check and this fallback.
-    if (busy || (editor && !content(editor).trim())) return {ready: true};
-""" + _CLICK_SEND
 
 
 FOCUS_COMPOSER = _EDITOR + """
@@ -139,9 +140,43 @@ CHATGPT_FOCUSED = _EDITOR + """
     return Boolean(editor && (document.activeElement === editor || editor.contains(document.activeElement)));
 """
 
-CHATGPT_ENTER_STATUS = _EDITOR + """
-    if (busy || (editor && !content(editor).trim())) return {ready: true};
-    return {ready: false, reason: 'ChatGPT has not submitted the composer text'};
+_CHATGPT_BUTTON = """
+    const form = editor?.closest('form');
+    const buttons = [form?.querySelector(provider.send), document.querySelector(provider.send),
+        form?.querySelector('button[type="submit"]')].filter(Boolean);
+    const button = buttons.find(item => visible(item) && !item.disabled &&
+        item.getAttribute('aria-disabled') !== 'true');
+    const draft = editor?.value ?? editor?.innerText ?? editor?.textContent ?? '';
+"""
+
+CHATGPT_SEND_POSITION = _EDITOR + _CHATGPT_BUTTON + """
+    if (busy || !editor || !content(editor).trim()) return {state: 'no-draft'};
+    if (!buttons.length) return {state: 'missing', draft};
+    if (!button) return {state: 'unavailable'};
+    button.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    const bounds = button.getBoundingClientRect();
+    const left = Math.max(bounds.left, 0), right = Math.min(bounds.right, innerWidth);
+    const top = Math.max(bounds.top, 0), bottom = Math.min(bounds.bottom, innerHeight);
+    if (right <= left || bottom <= top) return {state: 'unavailable'};
+    return {state: 'ready', x: (left + right) / 2, y: (top + bottom) / 2, draft};
+"""
+
+_CHATGPT_SUBMISSION = """
+    const userCount = document.querySelectorAll('[data-message-author-role="user"]').length;
+    const assistantCount = document.querySelectorAll('[data-message-author-role="assistant"]').length;
+    const submitted = busy || (editor && !content(editor).trim()) ||
+        userCount > prompt.userCount || assistantCount > prompt.count;
+"""
+
+CHATGPT_POST_SEND = _EDITOR + _CHATGPT_SUBMISSION + """
+    return {ready: Boolean(submitted)};
+"""
+
+CHATGPT_RETRY_SEND = _EDITOR + _CHATGPT_SUBMISSION + _CHATGPT_BUTTON + """
+    if (submitted) return 'submitted';
+    if (!editor || !content(editor).trim() || draft !== prompt.draft || !button) return 'unavailable';
+    button.click();
+    return 'clicked';
 """
 
 UPLOAD_READY_TO_SEND = _EDITOR + """

@@ -6,17 +6,18 @@ import time
 from core.config import ConfigError, load_settings
 from drivers.base import BaseDriver
 from drivers.cdp import (CDP_EVALUATE_TIMEOUT, CDPConnection, CDPConnectionError, CDPTimeoutError,
-                         browser_connection, close_page_if_unchanged, debugger_path, page_targets)
-from drivers.composer import (CHATGPT_CLICK_SEND, CHATGPT_EDITORS, CHATGPT_ENTER_STATUS, CHATGPT_FOCUSED,
-                              CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD,
+                         PromptSubmissionError, browser_connection, close_provider_tabs, page_targets)
+from drivers.composer import (CHATGPT_FOCUSED, CHATGPT_POST_SEND, CHATGPT_RETRY_SEND, CHATGPT_SEND_POSITION,
+                              CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD, PROVIDER_EDITORS,
                               UPLOAD_READY_TO_SEND, locate_chatgpt, prepare_composer)
-from drivers.targets import PROVIDER_PAGES, duplicate_provider_tabs, matches_provider
+from drivers.provider_tabs import ordered_provider_tabs
+from drivers.targets import PROVIDER_PAGES, matches_provider
 
 
 _PROVIDERS = {
     "gemini": {
         "hosts": PROVIDER_PAGES["gemini"][1],
-        "editor": "rich-textarea [contenteditable=true], .ql-editor[contenteditable=true]",
+        "editor": PROVIDER_EDITORS["gemini"],
         "send": ('button.send-button, button[aria-label*="Send" i], button[aria-label*="Gửi" i], '
                  'button:has(mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"])'),
         "stop": "button.stop-button, button[aria-label='Stop response'], button[aria-label='Stop generating']",
@@ -25,7 +26,7 @@ _PROVIDERS = {
     "chatgpt": {
         "hosts": PROVIDER_PAGES["chatgpt"][1],
         "primary": "#prompt-textarea",
-        "editor": CHATGPT_EDITORS,
+        "editor": PROVIDER_EDITORS["chatgpt"],
         "send": "button[data-testid='send-button']",
         "stop": "button[data-testid='stop-button']",
         "responses": "[data-message-author-role='assistant']",
@@ -74,7 +75,7 @@ _RESOLVE_CHATGPT_INTERRUPTION = _CHATGPT_INTERRUPTION + """
 """
 
 _READ_CHATGPT_RESPONSE = _CHATGPT_INTERRUPTION + """
-    const replies = document.querySelectorAll(provider.responses);
+    const replies = document.querySelectorAll('[data-message-author-role="assistant"]');
     const last = replies[replies.length - 1];
     const blocks = last ? [...last.querySelectorAll('pre code')] : [];
     const visible = last?.innerText?.trimEnd() || '';
@@ -82,20 +83,24 @@ _READ_CHATGPT_RESPONSE = _CHATGPT_INTERRUPTION + """
     if (blocks.length === 1) {
         const block = blocks[0];
         const pre = block.closest('pre');
+        const rawCode = block.textContent ?? '';
         function hasProse(node) {
             if (node.nodeType === Node.TEXT_NODE) return Boolean(node.textContent.trim());
             if (node.nodeType !== Node.ELEMENT_NODE || node === pre ||
                 node.matches('button, svg, [role="toolbar"], [aria-hidden="true"]')) return false;
             return Array.from(node.childNodes).some(hasProse);
         }
-        if (!hasProse(last) || visible.trim() === (block.innerText ?? '').trim()) code = block.textContent ?? '';
+        const graftBlock = /^(?:@@@|<<<)[A-Z_]+/.test(rawCode.trimStart());
+        if (graftBlock || !hasProse(last) || visible.trim() === (block.innerText ?? '').trim()) code = rawCode;
     }
-    return {count: replies.length, text: visible || code, code, interruption: interruption()?.kind ?? '',
+    return {count: replies.length, userCount: document.querySelectorAll('[data-message-author-role="user"]').length,
+            text: visible || code, code, interruption: interruption()?.kind ?? '',
             busy: Boolean(document.querySelector(provider.stop))};
 """
 
 _READY_TIMEOUT = 5
 _SEND_TIMEOUT = 2
+_CHATGPT_POST_SEND_TIMEOUT = 2.5
 _COMPOSER_INTERVAL = 0.1
 _RESPONSE_INTERVAL = 0.6
 _RESPONSE_TIMEOUT = 120
@@ -105,7 +110,7 @@ _RESPONSE_STABLE_TIME = 2
 class AutoDriver(BaseDriver):
     name = "auto"
 
-    def __init__(self, *, target_id=None, excluded_targets=(), checkpoint=None, progress=None, clock=None, deduplicate=False):
+    def __init__(self, *, target_id=None, excluded_targets=(), checkpoint=None, progress=None, clock=None):
         settings = load_settings()
         self.port = settings["cdp_port"]
         self.provider = settings["provider"]
@@ -115,14 +120,13 @@ class AutoDriver(BaseDriver):
             raise ConfigError("provider must be 'gemini' or 'chatgpt'")
         self._connection = None
         self._page_path = None
-        self._targets = page_targets(self.port)
+        page_targets(self.port)
         self._target_id = target_id
         self._excluded_targets = excluded_targets
         self._checkpoint = checkpoint if checkpoint is not None else lambda: None
         self._progress = progress
         self._clock = clock if clock is not None else lambda: time.monotonic()
         self._images_pending = False
-        self._deduplicate = deduplicate
 
     def __enter__(self):
         return self
@@ -141,7 +145,7 @@ class AutoDriver(BaseDriver):
 
     def _connect(self):
         last_error = None
-        targets = self._targets
+        targets = page_targets(self.port)
         deadline = time.monotonic() + 8
         while self._target_id and not any(tab.get("id") == self._target_id and
                                           matches_provider(tab.get("url"), self.provider) for tab in targets):
@@ -150,31 +154,23 @@ class AutoDriver(BaseDriver):
                 raise CDPConnectionError("The GRAFT-BTW tab did not navigate to the selected provider")
             time.sleep(0.2)
             targets = page_targets(self.port)
-        for target in targets:
-            if not matches_provider(target.get("url"), self.provider):
-                continue
-            try:
-                path = debugger_path(target["webSocketDebuggerUrl"], self.port, "page")
-            except (AttributeError, KeyError, TypeError, ValueError):
-                continue
-            target_id = target.get("id") or path.rsplit("/", 1)[-1]
-            if not isinstance(target_id, str):
-                continue
-            if self._target_id and target_id != self._target_id:
-                continue
-            if not self._target_id and target_id in self._excluded_targets:
-                continue
+        if self._target_id:
+            targets = [tab for tab in targets if tab.get("id") == self._target_id]
+        excluded = () if self._target_id else self._excluded_targets
+        for target, path in ordered_provider_tabs(self.port, targets, self.provider, excluded=excluded,
+                                                checkpoint=self._checkpoint):
+            target_id = target["id"]
             try:
                 if not self._target_id:
                     with browser_connection(self.port) as browser:
                         browser.call("Target.activateTarget", targetId=target_id)
-                        if self._deduplicate:
-                            for duplicate in duplicate_provider_tabs(page_targets(self.port), keep=target_id,
-                                                                     excluded=self._excluded_targets):
-                                close_page_if_unchanged(self.port, browser, duplicate)
-                self._open_page(path)
+                        self._open_page(path)
+                        close_provider_tabs(self.port, browser, self.provider, keep=target_id, excluded=self._excluded_targets)
+                else:
+                    self._open_page(path)
                 return
             except CDPConnectionError as error:
+                self.close()
                 last_error = error
         if last_error is not None:
             raise last_error
@@ -289,13 +285,46 @@ class AutoDriver(BaseDriver):
             self._connection.key("a", "KeyA", 65, modifiers=2)
             self._connection.key("Backspace", "Backspace", 8)
         self._connection.call("Input.insertText", text=prompt)
+        time.sleep(0.4)
         if self._images_pending and not self._poll_composer(UPLOAD_READY_TO_SEND, 15, retry_timeout=True)["ready"]:
             raise CDPConnectionError("ChatGPT did not finish preparing the image attachment")
-        self._connection.key("Enter", "Enter", 13)
-        if not self._poll_composer(CHATGPT_ENTER_STATUS, _SEND_TIMEOUT, retry_timeout=True)["ready"]:
-            submitted = self._poll_composer(CHATGPT_CLICK_SEND, _SEND_TIMEOUT)
-            if not submitted["ready"]:
-                raise CDPConnectionError(f"Could not send the ChatGPT prompt: {submitted.get('reason')}")
+        deadline = self._clock() + _SEND_TIMEOUT
+        while True:
+            button = self._evaluate(CHATGPT_SEND_POSITION, retry_timeout=True)
+            if button["state"] != "unavailable" or self._clock() >= deadline:
+                break
+            time.sleep(_COMPOSER_INTERVAL)
+        try:
+            if button["state"] == "ready":
+                self._connection.click(button["x"], button["y"])
+            elif button["state"] == "missing" and self._evaluate(CHATGPT_FOCUSED, retry_timeout=True) is True:
+                self._connection.key("Enter", "Enter", 13)
+            else:
+                raise PromptSubmissionError("Could not send the ChatGPT prompt: the composer or send button is unavailable")
+            if self._verify_chatgpt_send():
+                return
+            outcome = self._evaluate(CHATGPT_RETRY_SEND, {**self._baseline, "draft": button["draft"]})
+            if outcome == "submitted" or (outcome == "clicked" and self._verify_chatgpt_send()):
+                return
+        except PromptSubmissionError:
+            raise
+        except CDPConnectionError as error:
+            raise PromptSubmissionError(f"ChatGPT submission could not be confirmed: {error}") from error
+        raise PromptSubmissionError(
+            "ChatGPT submission was not confirmed after checking the composer and retrying the send button when available"
+        )
+
+    def _verify_chatgpt_send(self):
+        deadline = self._clock() + _CHATGPT_POST_SEND_TIMEOUT
+        while (remaining := deadline - self._clock()) > 0:
+            try:
+                result = self._evaluate(CHATGPT_POST_SEND, self._baseline, response_timeout=remaining)
+            except CDPTimeoutError as error:
+                raise CDPConnectionError("ChatGPT submission could not be verified: the composer check timed out") from error
+            if result["ready"]:
+                return True
+            time.sleep(max(0, min(_COMPOSER_INTERVAL, deadline - self._clock())))
+        return False
 
     def send_prompt(self, prompt):
         self.activate_tab()

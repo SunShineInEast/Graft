@@ -1,10 +1,13 @@
 """Answer a side question in a separate conversation without writing project state."""
 
+from contextlib import ExitStack
+
 from core.attachments import resolve_references
 from core.config import get_setting
 from core.work import held
 from drivers.auto import AutoDriver, CDPConnectionError
 from drivers.browser import BrowserError
+from drivers.cdp import PromptSubmissionError
 from drivers.semi import SemiDriver
 from drivers.targets import PROVIDER_PAGES
 
@@ -32,14 +35,17 @@ def answer_btw(commands, question, control):
             commands.browser.ensure_browser_running()
             provider = get_setting("provider")
             url = PROVIDER_PAGES[provider][0]
-            with commands.browser.side_tab(get_setting("cdp_port"), url) as target:
-                with AutoDriver(target_id=target, checkpoint=control.checkpoint,
-                                progress=commands.log.write, clock=control.clock) as driver:
+            with ExitStack() as connections:
+                with held(commands.auto_input, control):
+                    target = connections.enter_context(commands.browser.side_tab(get_setting("cdp_port"), url))
+                    driver = connections.enter_context(AutoDriver(target_id=target, checkpoint=control.checkpoint,
+                                                                  progress=commands.log.write, clock=control.clock))
                     driver.page_command("Runtime.evaluate", expression="window.name = document.title = 'GRAFT-BTW'", returnByValue=True)
-                    with held(commands.auto_input, control):
-                        driver.attach_images(images)
-                        driver.send_prompt(prompt)
-                    response = driver.receive_response()
+                    driver.attach_images(images)
+                    driver.send_prompt(prompt)
+                response = driver.receive_response()
+        except PromptSubmissionError:
+            raise
         except (BrowserError, CDPConnectionError) as error:
             commands.log.write(f"[BTW] CDP fallback: {error}")
             commands.notify(f"Warning: GRAFT-BTW is using the clipboard: {error}")
