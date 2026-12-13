@@ -1,30 +1,9 @@
 """Apply project-local file actions and report their results."""
 
 import re
-import time
 from pathlib import Path, PureWindowsPath
 
-
-_INVALID_COMPONENT = re.compile(r'[<>:"|?*\x00-\x1f]')
-_DEVICE = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]", re.IGNORECASE)
-
-
-def _target_path(project_dir, relative_path):
-    path = PureWindowsPath(relative_path)
-    if path.anchor or not path.parts or ".." in path.parts:
-        raise ValueError("Expected a relative project path without '..'")
-    for part in path.parts:
-        device_name = part.split(".", 1)[0].rstrip(" ")
-        if part.endswith((".", " ")) or _INVALID_COMPONENT.search(part) or _DEVICE.fullmatch(device_name):
-            raise ValueError(f"Invalid Windows path component: {part!r}")
-
-    root = Path(project_dir).resolve()
-    target = root.joinpath(*path.parts).resolve()
-    if target == root or not target.is_relative_to(root):
-        raise ValueError("Path is outside the project directory")
-    if path.parts[0].casefold() == ".graft" or target.is_relative_to((root / ".graft").resolve()):
-        raise ValueError("Writes to .graft/ are not allowed")
-    return target
+from core.project_files import resolve_project_path, write_text_atomic
 
 
 def _patch(target, search, replacement):
@@ -47,31 +26,22 @@ def _patch(target, search, replacement):
     return contents[:start] + replacement + contents[end:]
 
 
-def _write(target, contents):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".graft-write-{time.time_ns()}.tmp")
-    output = temporary.open("x", encoding="utf-8", newline="")
-    try:
-        with output:
-            output.write(contents)
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def apply_file_action(project_dir, action):
     kind = action["type"]
     relative_path = action["path"]
     report = {"type": kind, "path": relative_path}
     try:
-        target = _target_path(project_dir, relative_path)
+        target = resolve_project_path(project_dir, relative_path)
+        graft_dir = (Path(project_dir) / ".graft").resolve()
+        if PureWindowsPath(relative_path).parts[0].casefold() == ".graft" or target.is_relative_to(graft_dir):
+            raise ValueError("Writes to .graft/ are not allowed")
         if kind == "WRITE":
             contents = action["content"]
         elif kind == "PATCH":
             contents = _patch(target, action["search"], action["replacement"])
         else:
             raise ValueError(f"Unsupported file action: {kind}")
-        _write(target, contents)
+        write_text_atomic(target, contents)
     except (OSError, ValueError, RuntimeError) as error:
         return {**report, "ok": False, "error": str(error)}
     return {**report, "ok": True}

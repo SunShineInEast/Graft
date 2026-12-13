@@ -6,6 +6,7 @@ from pathlib import Path
 
 from core.config import ConfigError, format_status, get_setting, load_settings, set_setting
 from core.session import run_session
+from core.state import StateError
 
 
 def _print_value(value):
@@ -31,6 +32,7 @@ def main():
     run.add_argument("request", help="Task to send to the AI.")
     run.add_argument("--mock-response", type=Path, help="Use a UTF-8 test reply in either mode.")
     run.add_argument("--max-turns", type=int, default=5, help="Maximum number of turns (default: 5).")
+    run.add_argument("-y", "--yes", action="store_true", help="Approve all AI-generated RUN commands.")
     args = parser.parse_args()
     project_dir = Path(__file__).resolve().parents[1]
 
@@ -40,14 +42,14 @@ def main():
         elif args.command == "run":
             if args.max_turns < 1:
                 run.error("--max-turns must be at least 1")
-            return run_session(project_dir, args.request, args.mock_response, args.max_turns)
+            return run_session(project_dir, args.request, args.mock_response, args.max_turns, assume_yes=args.yes)
         elif args.action == "list":
             print(json.dumps(load_settings(), ensure_ascii=False, indent=2))
         elif args.action == "get":
             _print_value(get_setting(args.key))
         else:
             _print_value(set_setting(args.key, args.value))
-    except (ConfigError, OSError, UnicodeError) as error:
+    except (ConfigError, StateError, OSError, UnicodeError) as error:
         parser.exit(1, f"graft: error: {error}\n")
     except KeyboardInterrupt:
         parser.exit(130, "\nGRAFT run interrupted.\n")
