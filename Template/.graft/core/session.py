@@ -1,4 +1,4 @@
-"""Run a bounded GRAFT conversation and journal each completed turn."""
+"""Run a GRAFT task and journal each completed turn."""
 
 import json
 import sys
@@ -10,14 +10,15 @@ from core.attachments import resolve_references
 from core.bug_logger import BugLog
 from core.config import ConfigError, load_settings
 from core.inspector import INSPECTIONS, inspect_project
-from core.parser import ParseError, contains_action_tag, parse_response
+from core.parser import MAX_RESPONSE_LINES, ParseError, check_repair, contains_action_tag, parse_response
 from core.patcher import apply_file_action
 from core.run_logs import record_command, record_inspection
 from core.runner import run_command
 from core.shell import DriverSettingsChanged, ShellCommands, UserQuit, driver_settings
 from core.state import (StateError, has_open_plan, parse_state_update, record_clarification, start_task,
-                        sync_project_tree, update_project_state)
-from core.work import held
+                        sync_project_tree, turn_prompt, update_project_state)
+from core.supervisor import Supervisor
+from core.work import PendingAsk, held
 from drivers.auto import AutoDriver, CDPConnectionError
 from drivers.browser import BrowserError
 from drivers.cdp import AutoTurnError
@@ -46,19 +47,46 @@ def _log_result(log, result, target=None):
     log(f"[{result['type']}] {status}" + (f" ({target!r})" if target else ""))
 
 
-def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=None):
+def _validated_actions(response):
+    actions = parse_response(response, enforce_workflow=True)
+    for action in actions:
+        if action["type"] == "UPDATE_GRAFT":
+            parse_state_update(action["content"])
+    return actions
+
+
+def _repair_actions(response, error):
+    if not contains_action_tag(response) or len(response.splitlines()) > MAX_RESPONSE_LINES:
+        return None
+    repaired = Supervisor(load_settings()).repair(response, error)
+    if not repaired:
+        return None
+    try:
+        actions = _validated_actions(repaired)
+        check_repair(response, repaired, actions)
+        for action in actions:
+            if action["type"] == "UPDATE_GRAFT" and "@@@UPDATE_GRAFT@@@" not in response:
+                if set(parse_state_update(action["content"])) != {"TRACE"}:
+                    return None
+                action["append_trace"] = True
+    except (ParseError, StateError):
+        return None
+    return actions
+
+
+def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=None, request=""):
     log = commands.log.write if commands is not None else lambda message: None
     notify = commands.notify if commands is not None else print
     try:
-        actions = parse_response(response, enforce_workflow=True)
-        for action in actions:
-            if action["type"] == "UPDATE_GRAFT":
-                parse_state_update(action["content"])
+        actions = _validated_actions(response)
     except (ParseError, StateError) as error:
-        BugLog(project_dir).failure("PARSE", error)
-        result = {"type": "PARSE", "ok": False, "error": str(error)}
-        _log_result(log, result)
-        return [result], False
+        actions = _repair_actions(response, error)
+        if not actions:
+            BugLog(project_dir).failure("PARSE", error)
+            result = {"type": "PARSE", "ok": False, "error": str(error)}
+            _log_result(log, result)
+            return [result], False
+        log("[SUPERVISOR] Repaired protocol")
 
     reports = []
     for action in actions:
@@ -86,7 +114,7 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
             reports.append(report)
         elif kind == "UPDATE_GRAFT":
             try:
-                update_project_state(project_dir, action["content"])
+                update_project_state(project_dir, action["content"], append_trace=action.get("append_trace", False))
                 reports.append({"type": kind, "ok": True})
             except (StateError, OSError, UnicodeError) as error:
                 reports.append({"type": kind, "ok": False, "error": str(error)})
@@ -95,20 +123,19 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
             reports.append({**action, "ok": True})
         elif kind == "ASK":
             question = action["content"]
-            if control is not None and commands is not None and commands.broker is not None:
-                answer = commands.broker.ask("ask", question + "\nType your answer, or /cancel.", control)
-            else:
-                notify(question)
-                try:
-                    answer = input("Answer > ")
-                except EOFError as error:
-                    raise UserQuit from error
-            report = {**action, "answer": answer, "ok": True}
-            try:
-                record_clarification(project_dir, question, answer)
-            except (StateError, OSError, UnicodeError) as error:
-                report.update(ok=False, error=f"Could not save clarification: {error}")
-            reports.append(report)
+            shell = commands or ShellCommands(project_dir, assume_yes)
+            pending = PendingAsk(question, request, shell.turns.task_turn)
+            settings = shell.settings()
+            answer = Supervisor(settings).answer(project_dir, pending) if settings["afk_auto_ask"] else ""
+            automated = bool(answer)
+            if not automated:
+                answer = shell.wait_for_answer(pending, control)
+            if control is not None:
+                control.check_cancelled()
+            record_clarification(project_dir, question, answer, automated=automated)
+            if automated:
+                log("[SUPERVISOR] Auto-answered ASK")
+            reports.append({**action, "answer": answer, "automated": automated, "ok": True})
         else:
             reports.append(apply_file_action(project_dir, action))
         result = reports[-1]
@@ -174,7 +201,8 @@ def _select_driver(project_dir, mock_response, commands, connections, control=No
     return auto
 
 
-def _exchange(driver, prompt, project_dir, mock_response, commands, connections, *, control=None, images=()):
+def _exchange(driver, prompt, project_dir, mock_response, commands, connections, *, control=None, images=(),
+              new_turn=True):
     while True:
         try:
             if control is not None:
@@ -185,8 +213,18 @@ def _exchange(driver, prompt, project_dir, mock_response, commands, connections,
                     driver.send_prompt(prompt)
                     return driver, driver.receive_response()
             with held(commands.auto_input, control):
+                if new_turn:
+                    limit = commands.settings()["chat_turn_limit"]
+                    if limit and commands.turns.count(driver.provider) >= limit:
+                        commands.log.write(f"[CHAT] Turn limit ({limit}) reached -> rotating to new chat")
+                        try:
+                            commands.new_chat(driver)
+                        except CDPConnectionError as error:
+                            raise AutoTurnError(f"Could not start a new {driver.provider} chat: {error}") from error
                 driver.attach_images(images)
                 driver.send_prompt(prompt)
+                if new_turn:
+                    commands.turns.sent(driver.provider)
             return driver, driver.receive_response()
         except DriverSettingsChanged:
             driver = _select_driver(project_dir, mock_response, commands, connections, control)
@@ -198,11 +236,12 @@ def _exchange(driver, prompt, project_dir, mock_response, commands, connections,
             driver = _fallback(project_dir, mock_response, commands, error, control)
 
 
-def run_session(project_dir, request, mock_response, max_turns, *, assume_yes=False, commands=None, control=None):
+def run_session(project_dir, request, mock_response, max_turns=None, *, assume_yes=False, commands=None, control=None):
     with ExitStack() as connections:
         if commands is None:
             commands = ShellCommands(project_dir, assume_yes)
             connections.callback(commands.browser.close_managed_browser)
+        commands.turns.task_turn = 0
         prompt_request, images = resolve_references(project_dir, request)
         start_task(project_dir, request)
         commands.log.write("Task started")
@@ -221,16 +260,21 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
     nudged = False
     active_settings = driver_settings()
 
-    for turn in range(1, max_turns + 1):
+    turn = 0
+    while True:
         if control is not None:
             control.checkpoint()
+        limit = commands.settings()["max_turns"] if max_turns is None else max_turns
+        if limit and turn >= limit:
+            break
+        turn += 1
+        commands.turns.task_turn = turn
         if driver_settings() != active_settings:
             if isinstance(driver, AutoDriver):
                 driver.close()
             driver = _select_driver(project_dir, mock_response, commands, connections, control)
             active_settings = driver_settings()
-        rules = sync_project_tree(project_dir)
-        prompt = f"{rules}\n\n## User request\n\n{request}\n\n## Previous turn results\n\n{previous}"
+        prompt = turn_prompt(project_dir, request, previous, turn)
         guidance = control.next_guidance() if control is not None else ""
         if guidance:
             prompt += f"\n\n## Updated user instructions\n\n{guidance}"
@@ -246,7 +290,7 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
                 nudged = True
                 commands.log.write("[CHATGPT] Requesting GRAFT tags (once)")
                 driver, response = _exchange(driver, _PROTOCOL_NUDGE, project_dir, mock_response, commands,
-                                             connections, control=control)
+                                             connections, control=control, new_turn=False)
         except UserQuit:
             commands.log.write(f"Turn {turn} ended (cancelled)")
             commands.notify("GRAFT run stopped by user.")
@@ -263,7 +307,8 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
                 _log_result(commands.log.write, reports[0])
                 done = False
             else:
-                reports, done = _apply_actions(project_dir, response, commands.assume_yes, commands=commands, control=control)
+                reports, done = _apply_actions(project_dir, response, commands.assume_yes, commands=commands,
+                                               control=control, request=request)
         except UserQuit:
             commands.log.write(f"Turn {turn} ended (cancelled)")
             commands.notify("GRAFT run stopped by user.")
@@ -321,5 +366,5 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
 
     sync_project_tree(project_dir)
     reason = "with an unresolved verification failure" if failed_verification is not None else "before DONE"
-    commands.notify(f"Reached the limit of {max_turns} turn(s) {reason}.")
+    commands.notify(f"Reached the limit of {limit} turn(s) {reason}.")
     return 1

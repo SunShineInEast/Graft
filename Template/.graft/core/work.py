@@ -10,6 +10,23 @@ from core.approval import APPROVAL_COMMANDS, APPROVAL_HINT
 from core.terminal import Terminal
 
 
+@dataclass
+class TurnCounters:
+    """One foreground task and independent provider conversations per shell."""
+
+    task_turn: int = 0
+    chat_turns: dict = field(default_factory=dict)
+
+    def count(self, provider):
+        return self.chat_turns.get(provider, 0)
+
+    def sent(self, provider):
+        self.chat_turns[provider] = self.count(provider) + 1
+
+    def reset_chat(self, provider):
+        self.chat_turns[provider] = 0
+
+
 class TaskCancelled(Exception):
     """A user cancelled a background operation."""
 
@@ -76,10 +93,18 @@ class TaskControl:
             return result
 
 
+@dataclass(frozen=True)
+class PendingAsk:
+    question: str
+    request: str
+    turn: int
+
+
 @dataclass(eq=False)
 class ConsoleRequest:
     kind: str
     control: TaskControl
+    context: PendingAsk = None
     done: Event = field(default_factory=Event)
     answer: str = ""
 
@@ -91,13 +116,19 @@ class ConsoleBroker:
         self._pending = deque()
         self.clipboard = Lock()
 
-    def ask(self, kind, message, control):
-        control.check_cancelled()
-        item = ConsoleRequest(kind, control)
+    @property
+    def pending_ask(self):
         with self._lock:
-            self._pending.append(item)
-            self.terminal.notify(message)
+            return next((item.context for item in self._pending
+                         if item.kind == "ask" and not item.control.cancelled.is_set()), None)
+
+    def ask(self, kind, message, control, *, context=None):
+        control.check_cancelled()
+        item = ConsoleRequest(kind, control, context)
         try:
+            with self._lock:
+                self._pending.append(item)
+            self.terminal.notify(message)
             while not item.done.wait(0.1):
                 control.check_cancelled()
             control.check_cancelled()
@@ -115,8 +146,14 @@ class ConsoleBroker:
             if line.startswith("/"):
                 if approval is not None and choice in APPROVAL_COMMANDS:
                     item = approval
-                elif choice == "/reply":
-                    item = next((entry for entry in pending if entry.kind == "clipboard"), None)
+                elif choice.split(maxsplit=1)[0] == "/reply":
+                    item = next((entry for entry in pending if entry.kind == "ask"), None)
+                    if item is not None:
+                        line = line[len("/reply"):].strip()
+                    elif choice == "/reply":
+                        item = next((entry for entry in pending if entry.kind == "clipboard"), None)
+                    else:
+                        return False
                 else:
                     return False
             elif approval is not None:

@@ -6,9 +6,10 @@ import sys
 from threading import Lock
 
 from core.bug_logger import BugLog
-from core.config import ConfigError, change_allowlist, format_status, get_setting, load_settings, set_setting
+from core.config import ConfigError, change_allowlist, format_status, format_turns, get_setting, load_settings, set_setting
 from core.log_viewer import LiveLog
 from core.terminal import Terminal
+from core.work import TurnCounters
 from drivers.auto import AutoDriver, CDPConnectionError
 from drivers.browser import BrowserError, BrowserManager
 from drivers.targets import PROVIDER_PAGES
@@ -24,10 +25,12 @@ _HELP = """Commands (a leading / is required)
   /buglog, /debug (/fix-bug)
   Attach a file with @path or @"path with spaces"; use /clip for a clipboard image.
   RUN approvals: /accept (/y), /deny (/n) (alias /d), /always (/a).
-  /reply reads a pending clipboard response.
+  /reply <answer> answers ASK. /reply alone reads a pending clipboard response.
+  /afk [on|off] lets a configured local supervisor answer ASK for this session.
   /mode <semi|auto>, /semi, /auto
   /provider <gemini|chatgpt>, /gemini, /chatgpt
   /config list | /config get <key> | /config set <key> <value>
+  Turn limits: max_turns (0 = unlimited), chat_turn_limit (0 = no automatic new chat)
   /yes [on|off]
   Text without a leading / is a task at the GRAFT prompt."""
 
@@ -50,7 +53,7 @@ def _display(value):
 
 
 class ShellCommands:
-    def __init__(self, project_dir, assume_yes=False, *, browser=None):
+    def __init__(self, project_dir, assume_yes=False, *, browser=None, turn_overrides=None):
         self.project_dir = project_dir
         self.assume_yes = assume_yes
         self.browser = browser if browser is not None else BrowserManager(project_dir)
@@ -59,7 +62,42 @@ class ShellCommands:
         self.terminal = Terminal()
         self.browser.notify_warning = self._browser_warning
         self.broker = None
+        self._standalone_ask = None
         self.auto_input = Lock()
+        self.turns = TurnCounters()
+        self.turn_overrides = dict(turn_overrides or {})
+
+    def settings(self):
+        return {**load_settings(), **self.turn_overrides}
+
+    @property
+    def pending_ask(self):
+        return self._standalone_ask or (self.broker.pending_ask if self.broker else None)
+
+    def wait_for_answer(self, pending, control):
+        message = (f"[ASK] {pending.question}\nAt GRAFT > type your answer, /reply <answer>, or /cancel.")
+        self.log.write("[ASK] Waiting for user answer")
+        if self.broker is not None and control is not None:
+            return self.broker.ask("ask", message, control, context=pending)
+        self._standalone_ask = pending
+        try:
+            self.notify(message)
+            while True:
+                line = input("GRAFT > ").strip()
+                if not line:
+                    continue
+                if not line.startswith("/"):
+                    return line
+                verb, *args = line.split(maxsplit=1)
+                if verb.lower() == "/cancel":
+                    raise UserQuit
+                if verb.lower() == "/reply" and args:
+                    return args[0]
+                self.dispatch(line)
+        except EOFError as error:
+            raise UserQuit from error
+        finally:
+            self._standalone_ask = None
 
     def prepare_browser(self):
         if get_setting("mode") == "auto":
@@ -100,12 +138,13 @@ class ShellCommands:
             print(message, file=sys.stderr)
 
     def banner(self):
-        settings = load_settings()
+        settings = self.settings()
         print("GRAFT")
-        for key in ("mode", "provider", "cdp_port", "auto_verify", "verify_command",
+        for key in ("mode", "provider", "cdp_port", "auto_verify", "verify_command", "afk_auto_ask",
                     "auto_launch_browser", "background_browser", "browser_profile_dir"):
             value = json.dumps(settings[key], ensure_ascii=False) if key == "verify_command" else _display(settings[key])
             print(f"{key}: {value}")
+        print(format_turns(settings, self.turns.task_turn, self.turns.count(settings["provider"])))
         print(f"--yes: {'on' if self.assume_yes else 'off'}")
         print(_HELP)
 
@@ -117,7 +156,7 @@ class ShellCommands:
         typed = command
         command = command[1:].lower()
         if command not in {"help", "status", "show", "login", "hide", "mode", "semi", "auto", "provider", "gemini", "chatgpt",
-                           "config", "yes", "clear", "exit", "quit", "tile", "rotate", "refresh", "reload", "newchat",
+                           "config", "yes", "afk", "clear", "exit", "quit", "tile", "rotate", "refresh", "reload", "newchat",
                            "allowlist", "log", "buglog"}:
             print(f"Unknown command {typed!r}. Type /help for available commands.")
             return True
@@ -163,6 +202,10 @@ class ShellCommands:
             self._save(command, args[0])
         elif command == "config":
             self._config(args)
+        elif command == "afk" and (not args or args in (["on"], ["off"])):
+            if args:
+                self.turn_overrides["afk_auto_ask"] = args == ["on"]
+            print(f"afk_auto_ask: {_display(self.settings()['afk_auto_ask'])}")
         elif command == "yes" and (not args or args in (["on"], ["off"])):
             self.assume_yes = args == ["on"] if args else not self.assume_yes
             print(f"--yes: {'on' if self.assume_yes else 'off'}")
@@ -188,8 +231,11 @@ class ShellCommands:
             self.notify("Usage: log clear | clean | strip | tail [N] | copy")
 
     def _status(self):
-        print(format_status(self.project_dir))
-        settings = load_settings()
+        settings = self.settings()
+        if pending := self.pending_ask:
+            print(f"[ASK] Waiting for user answer (turn {pending.turn}): {pending.question}")
+        print(format_status(self.project_dir, settings=settings, task_turn=self.turns.task_turn,
+                            chat_turn=self.turns.count(settings["provider"])))
         print(f"auto_verify: {_display(settings['auto_verify'])}")
         print(f"verify_command: {json.dumps(settings['verify_command'], ensure_ascii=False)}")
         print(f"--yes: {'on' if self.assume_yes else 'off'}")
@@ -205,13 +251,15 @@ class ShellCommands:
         self.browser.ensure_browser_running()
         with self.auto_input, AutoDriver(excluded_targets=self.browser.side_targets) as driver:
             if command == "newchat":
-                url = PROVIDER_PAGES[driver.provider][0] + ("/app" if driver.provider == "gemini" else "/")
-                result = driver.page_command("Page.navigate", url=url)
-                if result.get("errorText"):
-                    raise CDPConnectionError(result["errorText"])
-                driver.wait_for_page(url, result.get("loaderId"))
+                self.new_chat(driver)
             else:
                 driver.page_command("Page.reload", ignoreCache=True)
+
+    def new_chat(self, driver):
+        """Navigate under auto_input and reset only after the new page is ready."""
+        url = PROVIDER_PAGES[driver.provider][0] + ("/app" if driver.provider == "gemini" else "/")
+        driver.navigate_chat(url)
+        self.turns.reset_chat(driver.provider)
 
     @staticmethod
     def _allowlist(args):
@@ -239,9 +287,9 @@ class ShellCommands:
 
     def _config(self, args):
         if args == ["list"]:
-            print(json.dumps(load_settings(), ensure_ascii=False, indent=2))
+            print(json.dumps(self.settings(), ensure_ascii=False, indent=2))
         elif len(args) == 2 and args[0] == "get":
-            print(_display(get_setting(args[1])))
+            print(_display(self.turn_overrides[args[1]] if args[1] in self.turn_overrides else get_setting(args[1])))
         elif len(args) == 3 and args[0] == "set":
             value = args[2]
             if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
@@ -252,6 +300,7 @@ class ShellCommands:
 
     def _save(self, key, value):
         saved = set_setting(key, value)
+        self.turn_overrides.pop(key, None)
         print(f"Saved {key} = {json.dumps(saved, ensure_ascii=False)}")
         if key == "mode" and saved == "auto":
             self.prepare_browser()

@@ -7,6 +7,7 @@ from core.config import ConfigError, load_settings
 from core.log_viewer import LiveLog
 from core.parser import ParseError, contains_action_tag, fence_code_response, parse_response
 from core.project_files import resolve_project_path, write_text_atomic
+from core.supervisor import Supervisor
 from drivers.base import BaseDriver
 from drivers.cdp import (CDP_EVALUATE_TIMEOUT, AutoTurnError, CDPConnection, CDPConnectionError, CDPEvaluationError,
                          CDPTimeoutError, ChatResponseTimeout, PromptSubmissionError, browser_connection,
@@ -15,6 +16,7 @@ from drivers.composer import (CHATGPT_BUTTON_DIAGNOSTICS, CHATGPT_COMPOSER_SCOPE
                               CHATGPT_POST_SEND, CHATGPT_SEND, CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD,
                               PROVIDER_EDITORS, UPLOAD_READY_TO_SEND, locate_chatgpt, prepare_composer)
 from drivers.provider_tabs import ordered_provider_tabs
+from drivers.provider_ui import READ_UI, RETRY_UI, UI_STATUS
 from drivers.targets import PROVIDER_PAGES, matches_provider
 
 
@@ -272,6 +274,7 @@ class AutoDriver(BaseDriver):
         self.provider = settings["provider"]
         self.response_timeout = settings["response_timeout"]
         self.start_timeout = settings["start_timeout"]
+        self._supervisor = Supervisor(settings) if settings["local_supervisor_url"].strip() else None
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ConfigError("cdp_port must be an integer from 1 to 65535")
         if not isinstance(self.provider, str) or self.provider not in _PROVIDERS:
@@ -305,7 +308,10 @@ class AutoDriver(BaseDriver):
 
     def activate_tab(self):
         if self._connection is None:
-            self._connect()
+            if self._page_path:
+                self._open_page(self._page_path)
+            else:
+                self._connect()
 
     def _connect(self):
         last_error = None
@@ -425,7 +431,9 @@ class AutoDriver(BaseDriver):
         return response
 
     def _response_script(self):
-        return _READ_CHATGPT_RESPONSE if self.provider == "chatgpt" else _READ_RESPONSE
+        script = _READ_CHATGPT_RESPONSE if self.provider == "chatgpt" else _READ_RESPONSE
+        return (UI_STATUS + "const snapshot = (() => {" + script + "})();\n"
+                "snapshot.issue = providerStatus().issue; return snapshot;")
 
     def _read_response(self, *, debug=False, **options):
         chatgpt = self.provider == "chatgpt"
@@ -436,7 +444,7 @@ class AutoDriver(BaseDriver):
                    "baselineAssistantId": self._baseline.get("assistantId", ""),
                    "baselineUserId": self._baseline.get("userId", ""), "promptSample": self._chatgpt_prompt_sample,
                    "debug": debug} if chatgpt else None
-        result = self._evaluate(self._response_script(), context, retry_timeout=not chatgpt, **options)
+        result = self._evaluate(self._response_script(), context, **options)
         try:
             return self._validate_response(result)
         except CDPEvaluationError as error:
@@ -511,6 +519,24 @@ class AutoDriver(BaseDriver):
     def page_command(self, method, **params):
         self.activate_tab()
         return self._connection.call(method, **params)
+
+    def navigate_chat(self, url):
+        """Retry navigation on the same page socket path, before any prompt is sent."""
+        retries = 0
+        while True:
+            try:
+                result = self.page_command("Page.navigate", url=url)
+                if result.get("errorText"):
+                    raise CDPConnectionError(result["errorText"])
+                self.wait_for_page(url, result.get("loaderId"))
+                return
+            except CDPConnectionError as error:
+                transient = (isinstance(error, CDPTimeoutError) or isinstance(error.__cause__, OSError)
+                             or "net::ERR_" in str(error) or "context was destroyed" in str(error))
+                if not transient or not self._page_path or retries >= 2:
+                    raise
+                self.close()
+                retries = self._backoff("navigation error", retries)
 
     def wait_for_page(self, url, loader_id=None):
         deadline = self._clock() + 15
@@ -594,6 +620,8 @@ class AutoDriver(BaseDriver):
         self._chatgpt_prompt_sample = " ".join(prompt.split())[:120]
         ready = self._settled_chatgpt_composer()
         self._baseline = self._validate_response(ready.get("baseline"))
+        if self._baseline.get("issue") == "rate_limited":
+            raise AutoTurnError("chatgpt: rate_limited")
         self._focus_chatgpt(ready)
         self._paste_chatgpt(prompt, clear_draft=ready["draft"])
         if self._images_pending and not self._poll_composer(UPLOAD_READY_TO_SEND, 15, retry_timeout=True)["ready"]:
@@ -676,6 +704,13 @@ class AutoDriver(BaseDriver):
         return False
 
     def send_prompt(self, prompt):
+        try:
+            self._submit(prompt)
+        except CDPConnectionError as error:
+            self._diagnose_failure(error)
+            raise
+
+    def _submit(self, prompt):
         self.activate_tab()
         if self.provider == "chatgpt":
             started = self._clock()
@@ -692,6 +727,8 @@ class AutoDriver(BaseDriver):
         if not prepared["ready"]:
             raise CDPConnectionError(f"{self.provider} composer was not ready within 5 seconds: {prepared.get('reason')}")
         self._baseline = self._validate_response(prepared.get("baseline"))
+        if self._baseline.get("issue") == "rate_limited":
+            raise AutoTurnError("gemini: rate_limited")
         if self._evaluate(FILL_COMPOSER, prompt) is not True:
             raise CDPConnectionError(f"Could not fill the {self.provider} chat editor")
 
@@ -708,15 +745,43 @@ class AutoDriver(BaseDriver):
             return
         raise CDPConnectionError(f"Could not send the {self.provider} prompt: {submitted.get('reason')}")
 
+    def _diagnose_failure(self, error):
+        """Check even a disabled composer for quota notices. Never repeat a submitted prompt."""
+        status = {}
+        try:
+            result = self._evaluate(READ_UI, deadline=self._clock() + 2)
+            if isinstance(result, dict):
+                status = result
+        except CDPConnectionError:
+            pass
+        supervisor = self._supervisor
+        label = supervisor.classify(self.provider, status.get("buttons", [])) if supervisor else ""
+        report = self._progress or print
+        if label:
+            report(f"[SUPERVISOR] {self.provider}: {label}")
+        if "rate_limited" in str(error) or status.get("issue") == "rate_limited" or label == "rate_limited":
+            other = "gemini" if self.provider == "chatgpt" else "chatgpt"
+            raise AutoTurnError(f"{self.provider}: rate_limited. Wait for quota reset or switch with /provider {other}.",
+                                diagnostics=getattr(error, "diagnostics", ())) from error
+
     def receive_response(self, *, prefer_code=True):
         try:
             return self._receive_response(prefer_code=prefer_code)
-        except AutoTurnError:
-            raise
         except CDPConnectionError as error:
-            if self.provider == "chatgpt" and self._chatgpt_sent_at is not None:
-                raise AutoTurnError(f"Could not read the submitted ChatGPT turn: {error}") from error
-            raise
+            self._diagnose_failure(error)
+            if isinstance(error, AutoTurnError):
+                raise
+            raise AutoTurnError(f"Could not read the submitted {self.provider} turn: {error}") from error
+
+    def _backoff(self, issue, retries, deadline=None):
+        if retries >= 2:
+            raise AutoTurnError(f"{self.provider}: {issue} after 2 retries")
+        delay = 2 ** retries
+        report = self._progress or print
+        report(f"[CHAT] {self.provider}: {issue}, retry {retries + 1}/2 in {delay}s")
+        time.sleep(delay if deadline is None else min(delay, max(0, deadline - self._clock())))
+        self._checkpoint()
+        return retries + 1
 
     def _receive_response(self, *, prefer_code):
         started = self._clock()
@@ -734,6 +799,7 @@ class AutoDriver(BaseDriver):
         poll_snapshot_at = started + _CHATGPT_POLL_DEBUG_DELAY
         reason = "no_new_assistant"
         changed = started
+        retries = 0
         report = self._progress if self._progress is not None else print
         report(f"Waiting for {self.provider} response...")
         while (now := self._clock()) < deadline:
@@ -746,9 +812,18 @@ class AutoDriver(BaseDriver):
             try:
                 reply = self._read_response(deadline=poll_deadline, debug=take_snapshot or refresh_error_snapshot)
             except CDPConnectionError as error:
+                if isinstance(error, AutoTurnError):
+                    raise
+                if not isinstance(error, CDPEvaluationError):
+                    previous = None
+                    if chatgpt:
+                        self._write_chatgpt_debug("cdp_error", last_reply, started=started,
+                                                  event="poll exception", error=error, fresh=False)
+                    self.close()
+                    if self._clock() < poll_deadline:
+                        retries = self._backoff("CDP connection error", retries, poll_deadline)
+                    continue
                 if not chatgpt:
-                    if isinstance(error, CDPTimeoutError) and self._clock() >= poll_deadline:
-                        break
                     raise
                 previous = None
                 reason = "cdp_error"
@@ -762,12 +837,25 @@ class AutoDriver(BaseDriver):
                 if fatal:
                     raise AutoTurnError(f"ChatGPT response DOM check failed {len(dom_errors)} times in a row",
                                         diagnostics=dom_errors) from error
-                if not isinstance(error, CDPEvaluationError):
-                    self.close()
                 time.sleep(max(0, min(_RESPONSE_INTERVAL, poll_deadline - self._clock())))
                 continue
             dom_errors.clear()
             now = self._clock()
+            issue = reply.get("issue")
+            if issue == "rate_limited":
+                raise AutoTurnError(f"{self.provider}: rate_limited")
+            if issue in {"network_error", "regenerate_needed"}:
+                retries = self._backoff(issue, retries, deadline)
+                previous = None
+                if self._clock() >= deadline:
+                    break
+                # Recheck after backoff. Only the provider's own recovery button may be clicked.
+                recovered = self._evaluate(RETRY_UI, deadline=deadline)
+                if recovered.get("issue") == "rate_limited":
+                    raise AutoTurnError(f"{self.provider}: rate_limited")
+                start_deadline = min(deadline, self._clock() + self.start_timeout)
+                time.sleep(min(_RESPONSE_INTERVAL, max(0, deadline - self._clock())))
+                continue
             if chatgpt:
                 last_reply = reply
                 source = reply.get("candidateSource", "")
@@ -848,4 +936,4 @@ class AutoDriver(BaseDriver):
             if not reply_started and start_deadline <= deadline:
                 raise ChatResponseTimeout(f"ChatGPT did not start responding within {self.start_timeout} seconds after sending")
             raise ChatResponseTimeout(f"ChatGPT did not complete its response within {self.response_timeout} seconds")
-        raise CDPConnectionError(f"Timed out waiting for a new {self.provider} reply")
+        raise ChatResponseTimeout(f"Timed out waiting for a new {self.provider} reply")

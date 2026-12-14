@@ -176,6 +176,15 @@ def sync_project_tree(project_root):
     return _save(document)
 
 
+def turn_prompt(project_root, request, previous, turn):
+    rules = sync_project_tree(project_root)
+    prompt = f"{rules}\n\n## User request\n\n{request}\n\n## Previous turn results\n\n{previous}"
+    if turn > 1:
+        prompt += ("\n\nContinue the current task from [ANCHOR], [TRACE] and the results above. "
+                   "Do not restart or reread files already covered unless needed for the next action.")
+    return prompt
+
+
 def start_task(project_root, request):
     document = _load(project_root)
     target = json.dumps(request, ensure_ascii=False)
@@ -183,13 +192,19 @@ def start_task(project_root, request):
     _save(document)
 
 
-def record_clarification(project_root, question, answer):
+def supervisor_context(project_root):
+    sections = _load(project_root)[3]
+    return {key: sections[key] for key in ("SPEC", "CONTRACTS", "PLAN", "ANCHOR")}
+
+
+def record_clarification(project_root, question, answer, *, automated=False):
     """Persist the user's answer before starting another turn."""
     document = _load(project_root)
     sections = document[3]
     question = escape(" ".join(question.splitlines()).strip(), quote=False)
     answer = escape(" ".join(answer.splitlines()).strip(), quote=False)
-    entry = f'{_CLARIFICATION}Hỏi: {question} | Đáp: {answer or "(trống)"}'
+    source = "[Supervisor] " if automated else ""
+    entry = f'{_CLARIFICATION}{source}Hỏi: {question} | Đáp: {answer or "(trống)"}'
     for key in _CLARIFICATION_SECTIONS:
         sections[key] = sections[key].rstrip() + "\n" + entry
     _save(document)
@@ -218,10 +233,12 @@ def parse_state_update(state_block):
     return updates
 
 
-def update_project_state(project_root, state_block):
+def update_project_state(project_root, state_block, *, append_trace=False):
     updates = parse_state_update(state_block)
     document = _load(project_root)
     sections = document[3]
+    if append_trace and "TRACE" in updates:
+        updates["TRACE"] = sections["TRACE"].rstrip() + "\n" + updates["TRACE"]
     if "PITFALLS" in updates:
         missing = [line for line in _PITFALLS if line not in updates["PITFALLS"].splitlines()]
         if missing:

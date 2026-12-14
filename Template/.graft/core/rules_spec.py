@@ -28,7 +28,7 @@ RULES = """## [RULES] Workflow Protocol
 
 - `@@@SAY@@@` đến `@@@END@@@` hiển thị lời giải thích, tư vấn hoặc tóm tắt trên Terminal chính.
 - Khi người dùng hỏi, thảo luận hoặc chưa yêu cầu sửa tệp, dùng `SAY` rồi `@@@DONE@@@` để trả lời. Giữ nội dung trong thẻ giao thức và khối mã bốn dấu huyền.
-- `@@@ASK@@@` đến `@@@END@@@` đặt câu hỏi làm rõ. Đặt `ASK` cuối lượt, chờ câu trả lời của người dùng ở lượt tiếp theo và chưa gửi `DONE`. GRAFT tự lưu câu hỏi và câu trả lời vào `[SPEC]` và `[TRACE]`.
+- `@@@ASK@@@` đến `@@@END@@@` đặt câu hỏi làm rõ. Đặt `ASK` cuối lượt. Không kết hợp `ASK` và `DONE` trong cùng phản hồi. GRAFT thực hiện các thao tác trước `ASK`, tạm dừng đến khi có câu trả lời, lưu hỏi–đáp vào `[SPEC]` và `[TRACE]`, rồi gửi câu trả lời trong kết quả lượt trước.
 - Khi hoàn tất tác vụ lập trình, nên dùng một khối `SAY` ngắn trước `DONE` để tóm tắt thay đổi và cách chạy hoặc kiểm tra.
 
 Ví dụ một lượt đọc:

@@ -8,7 +8,7 @@ _KINDS = "TREE|READ|SLICE|TAIL|FIND|WRITE|PATCH|RUN|STATE|UPDATE_GRAFT|SAY|ASK|D
 _START = re.compile(rf"(@@@|<<<)({_KINDS}|SEARCH|REPLACE|END)\b")
 _ARGUMENT_ACTIONS = {"TREE", "READ", "SLICE", "TAIL", "FIND", "WRITE", "PATCH"}
 _FENCE = re.compile(r"(\x60{3,4})(?:[ \t]*[\w+.-]+)?[ \t]*")
-_MAX_RESPONSE_LINES = 600
+MAX_RESPONSE_LINES = 600
 
 
 class ParseError(ValueError):
@@ -31,8 +31,8 @@ def _response_lines(response):
     lines = normalized.split("\n")
     if normalized.endswith("\n"):
         lines.pop()
-    if len(lines) > _MAX_RESPONSE_LINES:
-        raise ParseError(f"Response has {len(lines)} lines and exceeds the safety limit of {_MAX_RESPONSE_LINES} lines.")
+    if len(lines) > MAX_RESPONSE_LINES:
+        raise ParseError(f"Response has {len(lines)} lines and exceeds the safety limit of {MAX_RESPONSE_LINES} lines.")
     while lines and not lines[-1].strip():
         lines.pop()
     first = next((index for index, line in enumerate(lines) if line.strip()), 0)
@@ -159,6 +159,8 @@ def parse_response(response, *, enforce_workflow=False):
         if not start:
             continue
         if actions and actions[-1]["type"] in {"ASK", "DONE"}:
+            if {actions[-1]["type"], start[2]} == {"ASK", "DONE"}:
+                raise ParseError("ASK and DONE cannot be combined in one turn")
             raise ParseError(f"Line {index}: {actions[-1]['type']} must be the final action")
         prefix, kind = start.groups()
         suffix = "@@@" if prefix == "@@@" else ">>>"
@@ -202,3 +204,27 @@ def parse_response(response, *, enforce_workflow=False):
         if work[-1]["type"] != "UPDATE_GRAFT" or sum(action["type"] == "UPDATE_GRAFT" for action in work) != 1:
             raise ParseError("A write turn must end with one UPDATE_GRAFT block before optional SAY, ASK or DONE")
     return actions
+
+
+def check_repair(original, repaired, actions):
+    """A format repair cannot introduce operations or change their payloads."""
+    try:
+        previous = parse_response(original)
+    except ParseError:
+        # Accept only PATCH delimiter edits if the original couldn't be parsed.
+        kinds = {action["type"] for action in actions}
+        if "PATCH" not in kinds or not kinds <= {"PATCH", "UPDATE_GRAFT", "ASK", "SAY", "DONE"}:
+            raise
+
+        def payload(text):
+            return [line for line in _response_lines(text)
+                    if not re.fullmatch(r"@{2,4}(?:SEARCH|REPLACE|END)@{2,4}", line.strip())]
+
+        if payload(original) != payload(repaired):
+            raise ParseError("Repair changed PATCH content")
+        return
+    if (any(a["type"] in {"WRITE", "PATCH"} for a in previous)
+            and not any(a["type"] == "UPDATE_GRAFT" for a in previous)):
+        actions = [a for a in actions if a["type"] != "UPDATE_GRAFT"]
+    if actions != previous:
+        raise ParseError("Repair changed the requested actions")

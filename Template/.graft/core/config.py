@@ -21,6 +21,11 @@ DEFAULT_SETTINGS = {
     "protected_paths": [".env", "*.pem", "*.key"],
     "response_timeout": 180,
     "start_timeout": 45,
+    "max_turns": 15,
+    "chat_turn_limit": 15,
+    "local_supervisor_url": "",
+    "local_supervisor_model": "local-model",
+    "afk_auto_ask": False,
 }
 SETTINGS_PATH = Path(__file__).resolve().parents[1] / "settings.json"
 _LOCK = threading.RLock()
@@ -63,7 +68,8 @@ def _read():
 def load_settings():
     with _LOCK:
         settings, needs_save = _read()
-        for key in ("auto_launch_browser", "background_browser", "browser_profile_dir", "open_log_window", "allowed_commands"):
+        for key in ("auto_launch_browser", "background_browser", "browser_profile_dir", "open_log_window",
+                    "allowed_commands", "local_supervisor_url", "local_supervisor_model", "afk_auto_ask"):
             value = settings[key]
             if type(value) is not type(DEFAULT_SETTINGS[key]):
                 raise ConfigError(f"Invalid type for {key} in settings.json")
@@ -71,6 +77,9 @@ def load_settings():
             _validate_string_list(key, settings[key])
         for key in ("response_timeout", "start_timeout"):
             settings[key] = _coerce(key, settings[key])
+        for key in ("max_turns", "chat_turn_limit"):
+            if type(settings[key]) is not int or settings[key] < 0:
+                raise ConfigError(f"{key} must be a non-negative integer")
         if needs_save:
             _save(settings)
         return settings
@@ -96,14 +105,32 @@ def get_setting(key):
     return settings[key]
 
 
-def format_status(project_dir):
-    settings = load_settings()
+def format_turns(settings, task_turn=0, chat_turn=0):
+    return (f"max_turns: {settings['max_turns']} (0 = unlimited) | task turn: {task_turn}\n"
+            f"chat_turn_limit: {settings['chat_turn_limit']} (0 = off) | chat turn: {chat_turn}")
+
+
+def format_status(project_dir, *, settings=None, task_turn=0, chat_turn=0):
+    if settings is None:
+        settings = load_settings()
     fields = [f"project_dir: {project_dir}"]
     fields.extend(f"{key}: {settings[key]}" for key in ("mode", "provider", "cdp_port"))
+    fields.append(format_turns(settings, task_turn, chat_turn))
+    fields.append(f"afk_auto_ask: {json.dumps(settings['afk_auto_ask'])}")
     return "\n".join(fields)
 
 
+def turn_limit(value):
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or value < 0:
+        raise ConfigError("Expected a non-negative integer")
+    return value
+
+
 def _coerce(key, value):
+    if key in {"max_turns", "chat_turn_limit"}:
+        return turn_limit(value)
     if key == "mode" and value not in ("semi", "auto"):
         raise ConfigError("mode must be 'semi' or 'auto'")
     if key == "provider" and value not in ("gemini", "chatgpt"):
@@ -129,13 +156,13 @@ def _coerce(key, value):
             except json.JSONDecodeError as error:
                 raise ConfigError(f"{key} must be a JSON array of strings") from error
         return _validate_string_list(key, value)
-    if key in {"auto_verify", "auto_launch_browser", "background_browser", "open_log_window"} and type(value) is not bool:
+    if key in {"auto_verify", "auto_launch_browser", "background_browser", "open_log_window", "afk_auto_ask"} and type(value) is not bool:
         if isinstance(value, str):
             normalized = value.strip().lower()
             if normalized in ("true", "false"):
                 return normalized == "true"
         raise ConfigError(f"{key} must be 'true' or 'false'")
-    if key in {"verify_command", "browser_profile_dir"} and not isinstance(value, str):
+    if key in {"verify_command", "browser_profile_dir", "local_supervisor_url", "local_supervisor_model"} and not isinstance(value, str):
         raise ConfigError(f"{key} must be a string")
     return value
 
