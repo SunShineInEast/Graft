@@ -10,7 +10,7 @@ from core.attachments import resolve_references
 from core.bug_logger import BugLog
 from core.config import ConfigError, load_settings
 from core.inspector import INSPECTIONS, inspect_project
-from core.parser import ParseError, parse_response
+from core.parser import ParseError, contains_action_tag, parse_response
 from core.patcher import apply_file_action
 from core.run_logs import record_command, record_inspection
 from core.runner import run_command
@@ -22,6 +22,18 @@ from drivers.auto import AutoDriver, CDPConnectionError
 from drivers.browser import BrowserError
 from drivers.cdp import AutoTurnError
 from drivers.semi import SemiDriver
+
+
+_PROTOCOL_NUDGE = (
+    "Please answer the previous request in a single ````text block closed with ````. "
+    "Use GRAFT actions such as @@@TREE@@@ or @@@READ: path@@@. "
+    "For a spoken answer use @@@SAY@@@, then @@@END@@@ and @@@DONE@@@ on separate lines."
+)
+
+
+def _chatgpt_prose(driver, response):
+    return (isinstance(driver, AutoDriver) and driver.provider == "chatgpt" and bool(response.strip())
+            and "@@@" not in response and not contains_action_tag(response))
 
 
 def _log_result(log, result, target=None):
@@ -150,7 +162,8 @@ def _select_driver(project_dir, mock_response, commands, connections, control=No
         auto = connections.enter_context(AutoDriver(excluded_targets=commands.browser.side_targets,
                                                     checkpoint=control.checkpoint if control else None,
                                                     progress=commands.log.write,
-                                                    clock=control.clock if control else None))
+                                                    clock=control.clock if control else None,
+                                                    project_dir=project_dir))
     except (BrowserError, CDPConnectionError) as error:
         return _fallback(project_dir, mock_response, commands, error, control)
 
@@ -205,6 +218,7 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
     run_id = time.time_ns()
     previous = "No previous turn."
     failed_verification = None
+    nudged = False
     active_settings = driver_settings()
 
     for turn in range(1, max_turns + 1):
@@ -223,9 +237,16 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
         commands.log.write(f"Turn {turn} started")
         prior_bugs = commands.bugs.read()
         started = time.monotonic()
+        initial_prose = None
         try:
             driver, response = _exchange(driver, prompt, project_dir, mock_response, commands, connections,
                                          control=control, images=images if turn == 1 else ())
+            if not nudged and _chatgpt_prose(driver, response):
+                initial_prose = response
+                nudged = True
+                commands.log.write("[CHATGPT] Requesting GRAFT tags (once)")
+                driver, response = _exchange(driver, _PROTOCOL_NUDGE, project_dir, mock_response, commands,
+                                             connections, control=control)
         except UserQuit:
             commands.log.write(f"Turn {turn} ended (cancelled)")
             commands.notify("GRAFT run stopped by user.")
@@ -236,7 +257,13 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
 
         commands.log.write(f"Turn {turn} response received in {time.monotonic() - started:.1f}s")
         try:
-            reports, done = _apply_actions(project_dir, response, commands.assume_yes, commands=commands, control=control)
+            if nudged and _chatgpt_prose(driver, response):
+                commands.notify(response)
+                reports = [{"type": "SAY", "content": response, "ok": True}]
+                _log_result(commands.log.write, reports[0])
+                done = False
+            else:
+                reports, done = _apply_actions(project_dir, response, commands.assume_yes, commands=commands, control=control)
         except UserQuit:
             commands.log.write(f"Turn {turn} ended (cancelled)")
             commands.notify("GRAFT run stopped by user.")
@@ -274,6 +301,8 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             "turn": turn, "mode": mode, "provider": provider, "driver": driver.name,
             "request": request, "response": response, "results": reports,
         }
+        if initial_prose is not None:
+            record["response_before_nudge"] = initial_prose
         log_path = logs / f"run-{run_id}-turn-{turn:02}.json"
         with log_path.open("x", encoding="utf-8") as log:
             json.dump(record, log, ensure_ascii=False, indent=2)

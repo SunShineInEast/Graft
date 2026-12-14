@@ -146,6 +146,7 @@ def locate_chatgpt(read_response):
         const left = Math.max(bounds.left, 0), right = Math.min(bounds.right, innerWidth);
         const top = Math.max(bounds.top, 0), bottom = Math.min(bounds.bottom, innerHeight);
         if (right <= left || bottom <= top) return {{ready: false, reason: 'the composer is outside the visible viewport'}};
+        delete globalThis[key];
         return {{ready: true, x: (left + right) / 2, y: (top + bottom) / 2,
                 draft: Boolean(content(editor)), baseline: (() => {{{read_response}}})()}};
     """
@@ -167,8 +168,8 @@ CHATGPT_PASTE_STATUS = _EDITOR + _CHATGPT_DRAFT + """
     return current ? 'changed' : 'empty';
 """
 
-_CHATGPT_BUTTONS = """
-    function composerScope() {
+CHATGPT_COMPOSER_SCOPE = """
+    function composerScope(editor) {
         const container = editor?.closest('form') ??
             editor?.closest('[data-testid="composer"], [data-type="unified-composer"]');
         if (container) return container;
@@ -181,7 +182,10 @@ _CHATGPT_BUTTONS = """
         }
         return nearest ?? editor?.parentElement;
     }
-    const scope = composerScope();
+"""
+
+_CHATGPT_BUTTONS = CHATGPT_COMPOSER_SCOPE + """
+    const scope = composerScope(editor);
     const buttons = Array.from(scope?.querySelectorAll('button') ?? []);
     const disabled = button => button.disabled || button.getAttribute('aria-disabled') === 'true';
     const exclude = '[data-testid="composer-speech-button"], [data-testid="composer-plus-btn"], ' +
@@ -204,8 +208,8 @@ _CHATGPT_BUTTONS = """
 """
 
 _CHATGPT_SUBMISSION = """
-    const users = document.querySelectorAll('[data-message-author-role="user"]');
-    const assistants = document.querySelectorAll('[data-message-author-role="assistant"]');
+    const users = document.querySelectorAll(provider.users);
+    const assistants = document.querySelectorAll(provider.responses);
     function hasNewMessage(messages, count, id) {
         const lastId = messages[messages.length - 1]?.getAttribute('data-message-id');
         return messages.length > count || Boolean(lastId && lastId !== id);

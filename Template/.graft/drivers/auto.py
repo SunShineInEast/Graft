@@ -4,12 +4,16 @@ import json
 import time
 
 from core.config import ConfigError, load_settings
+from core.log_viewer import LiveLog
+from core.parser import ParseError, contains_action_tag, fence_code_response, parse_response
+from core.project_files import resolve_project_path, write_text_atomic
 from drivers.base import BaseDriver
-from drivers.cdp import (CDP_EVALUATE_TIMEOUT, AutoTurnError, CDPConnection, CDPConnectionError, CDPTimeoutError,
-                         ChatResponseTimeout, PromptSubmissionError, browser_connection, close_provider_tabs, page_targets)
-from drivers.composer import (CHATGPT_BUTTON_DIAGNOSTICS, CHATGPT_FOCUSED, CHATGPT_PASTE_STATUS, CHATGPT_POST_SEND,
-                              CHATGPT_SEND, CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD, PROVIDER_EDITORS,
-                              UPLOAD_READY_TO_SEND, locate_chatgpt, prepare_composer)
+from drivers.cdp import (CDP_EVALUATE_TIMEOUT, AutoTurnError, CDPConnection, CDPConnectionError, CDPEvaluationError,
+                         CDPTimeoutError, ChatResponseTimeout, PromptSubmissionError, browser_connection,
+                         close_provider_tabs, evaluate_value, page_targets)
+from drivers.composer import (CHATGPT_BUTTON_DIAGNOSTICS, CHATGPT_COMPOSER_SCOPE, CHATGPT_FOCUSED, CHATGPT_PASTE_STATUS,
+                              CHATGPT_POST_SEND, CHATGPT_SEND, CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD,
+                              PROVIDER_EDITORS, UPLOAD_READY_TO_SEND, locate_chatgpt, prepare_composer)
 from drivers.provider_tabs import ordered_provider_tabs
 from drivers.targets import PROVIDER_PAGES, matches_provider
 
@@ -30,7 +34,8 @@ _PROVIDERS = {
         "send": ("button#composer-submit-button", 'button[data-testid="send-button"]',
                  'button[aria-label*="Send" i], button[aria-label*="Gửi" i]'),
         "stop": 'button[data-testid="stop-button"], button[aria-label*="Stop" i]',
-        "responses": "[data-message-author-role='assistant']",
+        "responses": '[data-message-author-role="assistant"], [data-chatgpt-assistant-response]',
+        "users": '[data-message-author-role="user"], [data-user-message-bubble]',
     },
 }
 
@@ -75,25 +80,173 @@ _RESOLVE_CHATGPT_INTERRUPTION = _CHATGPT_INTERRUPTION + """
     return true;
 """
 
-_READ_CHATGPT_RESPONSE = _CHATGPT_INTERRUPTION + """
-    const replies = document.querySelectorAll('[data-message-author-role="assistant"]');
-    const last = replies[replies.length - 1];
-    const users = document.querySelectorAll('[data-message-author-role="user"]');
-    const code = last ? Array.from(last.querySelectorAll('pre code'), block => block.textContent).join('\\n') : '';
-    function render(node) {
-        if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
-        if (node.nodeType !== Node.ELEMENT_NODE ||
-            node.matches('button, svg, [role="toolbar"], [aria-hidden="true"]')) return '';
-        if (node.matches('pre')) return '\\n' + (node.querySelector('code') ?? node).textContent + '\\n';
-        if (node.matches('br')) return '\\n';
-        const text = Array.from(node.childNodes, render).join('');
-        return node.matches('p, div, li') ? text + '\\n' : text;
+_READ_CHATGPT_RESPONSE = _CHATGPT_INTERRUPTION + CHATGPT_COMPOSER_SCOPE + """
+    const replies = Array.from(document.querySelectorAll(provider.responses));
+    const users = document.querySelectorAll(provider.users);
+    const turnSelector = 'article[data-testid^="conversation-turn-"]';
+    const userSelector = provider.users + ', [data-turn="user"], [data-testid="user-message"]';
+    const codeSelector = 'pre, .cm-content, [data-code-block-source]';
+    const main = document.querySelector('main, [role="main"]');
+    const articles = Array.from(document.querySelectorAll('article'))
+        .filter(article => article.matches(turnSelector) || main?.contains(article));
+    const pres = Array.from((main ?? document).querySelectorAll(codeSelector));
+    const user = users[users.length - 1] ?? Array.from(document.querySelectorAll(userSelector)).pop();
+    const newConversation = prompt?.baselinePath === '/' && /^\\/c\\/[^/]+\\/?$/.test(location.pathname);
+    const baselineCount = newConversation ? 0 : (prompt?.baselineCount ?? 0);
+    const normalize = text => text.replace(/\\r\\n?/g, '\\n');
+    const actionControls = 'button, [role="button"], svg, [role="toolbar"], [aria-hidden="true"], ' +
+        '[data-conversation-role], [data-markdown-copy="exclude"]';
+    const adSelector = '[aria-label="Ad" i], [aria-label="Sponsored" i], [data-testid="ad"], ' +
+        '[data-testid^="ad-"], [data-testid*="advertisement" i], [data-ad]';
+    const adLabel = /^(Ad|This might also interest you\\.)$/i;
+    function isAdOnly(reply) {
+        if (reply.closest(adSelector)) return true;
+        if (reply.matches('aside, [role="complementary"]') &&
+            Array.from(reply.querySelectorAll('div, span, p')).some(label =>
+                !label.childElementCount && !label.closest('pre, code') && adLabel.test(label.textContent.trim()))) return true;
+        const firstLine = normalize(reply.innerText ?? reply.textContent).trimStart().split('\\n', 1)[0];
+        return adLabel.test(firstLine.trim());
     }
-    return {count: replies.length, userCount: users.length,
-            assistantId: last?.getAttribute('data-message-id') ?? '',
-            userId: users[users.length - 1]?.getAttribute('data-message-id') ?? '',
-            text: last ? render(last).trimEnd() : '', code, interruption: interruption()?.kind ?? '',
-            busy: Boolean(document.querySelector(provider.stop))};
+    const turnId = node => node?.getAttribute('data-message-id') ?? node?.getAttribute('data-content-search-unit-key') ??
+        node?.querySelector('[data-response-body]')?.getAttribute('data-response-body') ??
+        node?.closest('[data-accepted-prompt-id]')?.getAttribute('data-accepted-prompt-id') ??
+        node?.closest(turnSelector)?.getAttribute('data-testid') ?? '';
+    const userTurn = user?.closest('article') ?? user;
+    const newUser = Boolean(user && (newConversation || users.length > (prompt?.baselineUserCount ?? 0) ||
+        (turnId(user) && turnId(user) !== prompt?.baselineUserId)));
+    const afterUser = reply => !userTurn || (!userTurn.contains(reply) &&
+        Boolean(userTurn.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING));
+    const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+    function isReply(node) {
+        const article = node.closest('article, aside, [role="complementary"]');
+        if (!visible(node) || !afterUser(node) || node.closest(userSelector) || node.querySelector(userSelector) ||
+            isAdOnly(node) || (article && article !== node && isAdOnly(article))) return false;
+        // During hydration the prompt bubble may briefly have no role attribute.
+        const text = (article?.textContent ?? node.textContent ?? '').replace(/\\s+/g, ' ');
+        return !prompt?.promptSample || !text.includes(prompt.promptSample);
+    }
+    const assistantIndex = replies.findLastIndex((reply, index) => {
+        const changed = replies.length === baselineCount && index === replies.length - 1 && prompt?.baselineAssistantId &&
+            turnId(reply) && turnId(reply) !== prompt.baselineAssistantId;
+        return (index >= baselineCount || newUser || changed) && isReply(reply);
+    });
+    let articleIndex = assistantIndex < 0 ? articles.findLastIndex((article, index) =>
+        (newUser || index >= (newConversation ? 0 : prompt?.baselineArticleCount ?? 0)) && isReply(article)) : -1;
+    const preIndex = assistantIndex < 0 ? pres.findLastIndex((pre, index) =>
+        (newUser || index >= (newConversation ? 0 : prompt?.baselinePreCount ?? 0)) && isReply(pre)) : -1;
+    if (articleIndex >= 0 && preIndex >= 0 && !articles[articleIndex].matches(turnSelector) &&
+        !articles[articleIndex].querySelector(codeSelector + ', .markdown')) articleIndex = -1;
+    const candidate = replies[assistantIndex] ?? articles[articleIndex] ?? pres[preIndex];
+    const last = candidate ?? (prompt?.debug ? replies.findLast(reply => !isAdOnly(reply)) : null);
+    const adNodes = new Set(last?.querySelectorAll(adSelector) ?? []);
+    for (const label of last?.querySelectorAll('div, span, p') ?? []) {
+        if (label.childElementCount || label.closest('pre, code') || !adLabel.test(label.textContent.trim())) continue;
+        const aside = label.closest('aside, [role="complementary"]');
+        const card = aside ?? label.parentElement;
+        adNodes.add(card && card !== last && !card.matches('.markdown') && (aside || !card.querySelector('pre, .markdown'))
+            ? card : label);
+    }
+    const hiddenLayer = '[hidden], [aria-hidden="true"]';
+    const uiLabel = /^(Plain text|text|Copy|Copy code|Wrap)$/i;
+    const blocks = new Map();
+
+    function displayText(node, extractPre = false) {
+        if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
+        if (node.nodeType !== Node.ELEMENT_NODE || adNodes.has(node) ||
+            node.matches(actionControls + ', ' + hiddenLayer)) return '';
+        if (node.childElementCount === 0 && uiLabel.test(node.textContent.trim())) return '';
+        if (node.matches('br')) return '\\n';
+        if (extractPre && blocks.has(node)) return blocks.get(node).text;
+        const descendants = actionControls + ', ' + hiddenLayer + (extractPre ? ', ' + codeSelector : '');
+        if (!node.querySelector(descendants) && !Array.from(adNodes).some(ad => node.contains(ad)))
+            return node.innerText ?? node.textContent ?? '';
+        return Array.from(node.childNodes, child => {
+            const text = displayText(child, extractPre);
+            return text && child.nodeType === Node.ELEMENT_NODE && child.matches('p, div, li, pre, blockquote')
+                ? text + '\\n' : text;
+        }).join('');
+    }
+    function mirrorText(mirror) {
+        if (!mirror) return '';
+        const lines = Array.from(mirror.querySelectorAll('.cm-line'))
+            .filter(line => !line.closest(hiddenLayer)).map(line => line.textContent);
+        return normalize(lines.length ? lines.join('\\n') : (mirror.innerText ?? mirror.textContent));
+    }
+    function cleanBlock(text) {
+        const lines = text.replace(/^(?:[ \\t]*(?:Plain text|text|Copy code|Copy|Wrap))+[ \\t]*(?=@@@|<<<)/i, '').split('\\n');
+        const first = lines.findIndex(line => line.trim());
+        let start = first;
+        while (start >= 0 && start < lines.length && uiLabel.test(lines[start].trim())) start++;
+        const last = lines.findLastIndex(line => line.trim());
+        let end = last;
+        while (end >= start && end >= 0 && uiLabel.test(lines[end].trim())) end--;
+        if (end >= 0 && end < last && /(?:@@@|>>>|\\x60{3,4})$/.test(lines[end].trim())) {
+            lines.splice(end + 1, last - end);
+        }
+        return lines.slice(start > first ? start : 0).join('\\n');
+    }
+    const raw = {pre_code: [], cm_content: [], pre: []};
+    const codeBlocks = last?.matches(codeSelector) ? [last] : last?.querySelectorAll(codeSelector) ?? [];
+    for (const block of codeBlocks) {
+        if (!block.getClientRects().length || block.closest(hiddenLayer) ||
+            Array.from(adNodes).some(ad => ad.contains(block))) continue;
+        // A single widget may nest pre, a source div and a CodeMirror view.
+        if (block !== last && block.parentElement?.closest(codeSelector)) continue;
+        const mirror = block.matches('.cm-content') ? block : Array.from(block.querySelectorAll('.cm-content'))
+            .find(node => !node.closest(hiddenLayer));
+        const cm = mirrorText(mirror);
+        const code = normalize(block.querySelector('code')?.textContent ?? '');
+        const plain = !mirror && !code.trim() ? normalize(displayText(block)) : '';
+        if (prompt?.debug) {
+            if (code) raw.pre_code.push(code);
+            if (cm) raw.cm_content.push(cm);
+            if (block.matches('pre')) raw.pre.push(normalize(block.innerText ?? block.textContent));
+        }
+        // An empty CodeMirror widget may still have a hidden copy of an older value.
+        blocks.set(block, {text: cleanBlock(mirror ? cm : (code.trim() ? code : plain))});
+    }
+    const markdown = Array.from(last?.querySelectorAll('[data-markdown-text-style="assistant-message"], .markdown') ?? [])
+        .find(node => !Array.from(adNodes).some(ad => ad.contains(node))) ?? last;
+    const assistantTurn = last?.closest(turnSelector) ?? last;
+    const extracted = Array.from(blocks.values());
+    const editor = document.querySelector(provider.primary) ?? document.querySelector(provider.editor);
+    const idleSelector = 'button[data-testid="send-button"], button[aria-label*="Send" i], ' +
+        'button[aria-label*="Voice" i], button[data-testid="composer-speech-button"]';
+    const idleButton = Array.from(document.querySelectorAll(idleSelector)).find(visible);
+    const scope = composerScope(editor) ?? document.querySelector('[data-testid="composer"], [data-type="unified-composer"]') ??
+        idleButton?.closest('form') ?? idleButton?.parentElement;
+    const composerIdle = Array.from(scope?.querySelectorAll(idleSelector) ?? []).some(visible);
+    const stopVisible = Array.from(document.querySelectorAll(provider.stop)).some(button => visible(button) &&
+        (!composerIdle || !scope || scope.contains(button) || button.matches('button[data-testid="stop-button"]')));
+    const result = {url: location.href, path: location.pathname, count: replies.length, userCount: users.length,
+            articleCount: articles.length, preCount: pres.length, assistantIndex, assistantId: turnId(last), userId: turnId(user),
+            candidateSource: assistantIndex >= 0 ? 'assistant' : articleIndex >= 0 ? 'article' : preIndex >= 0 ? 'pre' : '',
+            candidateIndex: assistantIndex >= 0 ? assistantIndex : articleIndex >= 0 ? articleIndex : preIndex,
+            composerIdle,
+            text: markdown ? normalize(displayText(markdown, true)) : '', code: extracted.map(block => block.text).join('\\n'),
+            interruption: interruption()?.kind ?? '',
+            busy: stopVisible,
+            streaming: Boolean(last?.closest('.result-streaming') || assistantTurn?.querySelector('.result-streaming'))};
+    if (prompt?.debug) {
+        const allPres = document.querySelectorAll('pre');
+        const lastPre = allPres[allPres.length - 1];
+        const allArticles = document.querySelectorAll('article');
+        const lastArticle = allArticles[allArticles.length - 1] ?? lastPre?.parentElement;
+        result.document_title = document.title;
+        result.article_count = allArticles.length;
+        result.pre_count = allPres.length;
+        result.visible_buttons = Array.from(document.querySelectorAll('button')).filter(visible).map(button =>
+            ({tag: button.tagName.toLowerCase(), testid: button.getAttribute('data-testid'),
+                ariaLabel: button.getAttribute('aria-label')}));
+        result.last_pre = normalize(lastPre?.innerText ?? lastPre?.textContent ?? '');
+        result.last_article_outer_html = Array.from(lastArticle?.outerHTML ?? '').slice(0, 4000).join('');
+        result.composer_button_test_ids = Array.from(scope?.querySelectorAll('button[data-testid]') ?? [])
+            .filter(visible).map(button => button.getAttribute('data-testid'));
+        result.assistant_outer_html = Array.from(assistantTurn?.outerHTML ?? '').slice(0, 4000).join('');
+        for (const [source, values] of Object.entries(raw)) result[source] = values.join('\\n');
+        result.assistant_raw = normalize(last?.textContent ?? '');
+    }
+    return result;
 """
 
 _READY_TIMEOUT = 5
@@ -104,12 +257,16 @@ _CHATGPT_SETTLEMENT_INTERVAL = 0.5
 _COMPOSER_INTERVAL = 0.1
 _RESPONSE_INTERVAL = 0.6
 _RESPONSE_STABLE_TIME = 2
+_CHATGPT_DOM_ERROR_LIMIT = 3
+_CHATGPT_DEBUG_PATH = ".graft/logs/chatgpt_debug.json"
+_CHATGPT_POLL_DEBUG_PATH = ".graft/logs/chatgpt_poll_debug.json"
+_CHATGPT_POLL_DEBUG_DELAY = 5.0
 
 
 class AutoDriver(BaseDriver):
     name = "auto"
 
-    def __init__(self, *, target_id=None, excluded_targets=(), checkpoint=None, progress=None, clock=None):
+    def __init__(self, *, target_id=None, excluded_targets=(), checkpoint=None, progress=None, clock=None, project_dir=None):
         settings = load_settings()
         self.port = settings["cdp_port"]
         self.provider = settings["provider"]
@@ -126,10 +283,14 @@ class AutoDriver(BaseDriver):
         self._excluded_targets = excluded_targets
         self._checkpoint = checkpoint if checkpoint is not None else lambda: None
         self._progress = progress
+        self._project_dir = project_dir
         self._clock = clock if clock is not None else lambda: time.monotonic()
         self._images_pending = False
         self._chatgpt_sent_at = None
         self._chatgpt_started = False
+        self._baseline = {"count": 0}
+        self._chatgpt_prompt_sample = ""
+        self._chatgpt_runtime_errors = []
 
     def __enter__(self):
         return self
@@ -192,7 +353,19 @@ class AutoDriver(BaseDriver):
         self._connection = connection
         self._page_path = path
 
+    def _record_runtime_error(self, error):
+        if self.provider == "chatgpt":
+            self._chatgpt_runtime_errors.append(str(error))
+            del self._chatgpt_runtime_errors[:-12]
+
     def _evaluate(self, body, prompt=None, *, retry_timeout=False, deadline=None, **options):
+        try:
+            return self._evaluate_in_page(body, prompt, retry_timeout=retry_timeout, deadline=deadline, **options)
+        except CDPConnectionError as error:
+            self._record_runtime_error(error)
+            raise
+
+    def _evaluate_in_page(self, body, prompt, *, retry_timeout, deadline, **options):
         self._checkpoint()
         if self._connection is None:
             if self._page_path is not None and deadline is not None:
@@ -205,14 +378,15 @@ class AutoDriver(BaseDriver):
                 return {{graftError: 'The CDP tab navigated away from the configured provider'}};
             {body}
         }})({provider}, {json.dumps(prompt)})"""
-        params = {"expression": script, "awaitPromise": False, "returnByValue": True, **options}
+        params = dict(options)
         if deadline is not None:
             params["response_timeout"] = self._evaluation_budget(deadline)
         try:
-            response = self._connection.call("Runtime.evaluate", **params)
-        except CDPTimeoutError:
+            value = evaluate_value(self._connection, script, **params)
+        except CDPTimeoutError as error:
             if not retry_timeout or self._page_path is None:
                 raise
+            self._record_runtime_error(error)
             if self._progress is not None:
                 self._progress(f"{self.provider} DOM check timed out; retrying once")
             self.close()
@@ -222,13 +396,7 @@ class AutoDriver(BaseDriver):
             self._open_page(self._page_path, deadline=deadline)
             if deadline is not None:
                 params["response_timeout"] = self._evaluation_budget(deadline)
-            response = self._connection.call("Runtime.evaluate", **params)
-        if not isinstance(response, dict) or "exceptionDetails" in response:
-            raise CDPConnectionError("CDP could not access the chat page")
-        result = response.get("result")
-        if not isinstance(result, dict) or "value" not in result:
-            raise CDPConnectionError("CDP returned no value from the chat page")
-        value = result["value"]
+            value = evaluate_value(self._connection, script, **params)
         if isinstance(value, dict) and "graftError" in value:
             raise CDPConnectionError(value["graftError"])
         return value
@@ -248,15 +416,84 @@ class AutoDriver(BaseDriver):
             or type(response.get("busy")) is not bool
             or not isinstance(response.get("code", ""), str)
             or not isinstance(response.get("interruption", ""), str)
+            or type(response.get("userCount", 0)) is not int
+            or type(response.get("assistantIndex", -1)) is not int
+            or not isinstance(response.get("userId", ""), str)
+            or not isinstance(response.get("assistantId", ""), str)
         ):
-            raise CDPConnectionError("CDP returned an invalid chat response")
+            raise CDPEvaluationError("CDP returned an invalid chat response")
         return response
 
     def _response_script(self):
         return _READ_CHATGPT_RESPONSE if self.provider == "chatgpt" else _READ_RESPONSE
 
-    def _read_response(self, **options):
-        return self._validate_response(self._evaluate(self._response_script(), retry_timeout=True, **options))
+    def _read_response(self, *, debug=False, **options):
+        chatgpt = self.provider == "chatgpt"
+        context = {"baselineCount": self._baseline["count"], "baselinePath": self._baseline.get("path"),
+                   "baselineArticleCount": self._baseline.get("articleCount", 0),
+                   "baselinePreCount": self._baseline.get("preCount", 0),
+                   "baselineUserCount": self._baseline.get("userCount", 0),
+                   "baselineAssistantId": self._baseline.get("assistantId", ""),
+                   "baselineUserId": self._baseline.get("userId", ""), "promptSample": self._chatgpt_prompt_sample,
+                   "debug": debug} if chatgpt else None
+        result = self._evaluate(self._response_script(), context, retry_timeout=not chatgpt, **options)
+        try:
+            return self._validate_response(result)
+        except CDPEvaluationError as error:
+            self._record_runtime_error(error)
+            raise
+
+    def _write_chatgpt_debug(self, reason, last_reply, *, started, event, error=None, fresh=True):
+        if self._project_dir is None:
+            return
+        write_event = self._progress if self._progress is not None else LiveLog(self._project_dir).write
+        capture = last_reply or {}
+        elapsed = round(self._clock() - started, 3)
+        if fresh:
+            try:
+                capture = self._read_response(debug=True, deadline=self._clock() + _CHATGPT_POST_SEND_TIMEOUT)
+            except CDPConnectionError as capture_error:
+                capture = {**capture, "capture_error": str(capture_error)}
+        diagnostic = {
+            "reason": event,
+            "url": capture.get("url") or self._baseline.get("url"),
+            "assistant_count": capture.get("count"),
+            "baseline_count": self._baseline["count"],
+            "assistant_index": capture.get("assistantIndex", -1),
+            "composer_button_test_ids": capture.get("composer_button_test_ids", []),
+            "pre_code": capture.get("pre_code", ""),
+            "cm_content": capture.get("cm_content", ""),
+            "pre": capture.get("pre", ""),
+            "extracted_text": capture.get("code") or capture.get("text", ""),
+            "assistant_outer_html": capture.get("assistant_outer_html", "")[:4000],
+        }
+        if "capture_error" in capture:
+            diagnostic["capture_error"] = capture["capture_error"]
+        poll = {
+            **diagnostic, "elapsed_sec": elapsed, "current_url": diagnostic["url"],
+            "cdp_target_id": self._page_path.rsplit("/", 1)[-1] if self._page_path else self._target_id,
+            "blocking_reason": reason, "baseline_assistant_count": diagnostic["baseline_count"],
+            "current_assistant_count": diagnostic["assistant_count"], "assistant_raw": capture.get("assistant_raw", ""),
+            "candidate_source": capture.get("candidateSource", ""), "composer_idle": capture.get("composerIdle"),
+            "document_title": capture.get("document_title"), "article_count": capture.get("article_count"),
+            "pre_count": capture.get("pre_count"), "visible_buttons": capture.get("visible_buttons", []),
+            "last_pre": capture.get("last_pre", ""),
+            "last_article_outer_html": capture.get("last_article_outer_html", "")[:4000],
+            "runtime_evaluate_errors": self._chatgpt_runtime_errors.copy(),
+        }
+        if error is not None:
+            poll["error"] = str(error)
+        snapshots = [(_CHATGPT_POLL_DEBUG_PATH, poll)] if event != "empty extraction" else []
+        if event in {"empty extraction", "response timeout"}:
+            snapshots.append((_CHATGPT_DEBUG_PATH, diagnostic))
+        for relative_path, contents in snapshots:
+            try:
+                path = resolve_project_path(self._project_dir, relative_path)
+                write_text_atomic(path, json.dumps(contents, ensure_ascii=False, indent=2) + "\n")
+            except (OSError, ValueError, RuntimeError) as write_error:
+                write_event(f"[CHATGPT] Could not save debug log: {write_error}")
+            else:
+                write_event(f"[CHATGPT] {event}: {relative_path}")
 
     def _poll_composer(self, script, timeout, *, retry_timeout=False):
         deadline = self._clock() + timeout
@@ -289,9 +526,8 @@ class AutoDriver(BaseDriver):
                 if tree.get("frameTree", {}).get("frame", {}).get("loaderId") != loader_id:
                     time.sleep(0.1)
                     continue
-            value = self.page_command("Runtime.evaluate", expression=script, awaitPromise=False,
-                                      returnByValue=True, response_timeout=self._evaluation_budget(deadline))
-            if value.get("result", {}).get("value") is True:
+            self.activate_tab()
+            if evaluate_value(self._connection, script, response_timeout=self._evaluation_budget(deadline)) is True:
                 return
             time.sleep(0.1)
         raise CDPTimeoutError(f"The new {self.provider} chat page did not finish loading")
@@ -354,6 +590,8 @@ class AutoDriver(BaseDriver):
     def _send_chatgpt(self, prompt):
         self._chatgpt_sent_at = None
         self._chatgpt_started = False
+        self._chatgpt_runtime_errors.clear()
+        self._chatgpt_prompt_sample = " ".join(prompt.split())[:120]
         ready = self._settled_chatgpt_composer()
         self._baseline = self._validate_response(ready.get("baseline"))
         self._focus_chatgpt(ready)
@@ -440,8 +678,13 @@ class AutoDriver(BaseDriver):
     def send_prompt(self, prompt):
         self.activate_tab()
         if self.provider == "chatgpt":
+            started = self._clock()
             try:
                 self._send_chatgpt(prompt)
+            except CDPConnectionError as error:
+                if self._chatgpt_runtime_errors:
+                    self._write_chatgpt_debug("cdp_error", None, started=started, event="send exception", error=error)
+                raise
             finally:
                 self._images_pending = False
             return
@@ -484,6 +727,12 @@ class AutoDriver(BaseDriver):
         reply_started = self._chatgpt_started
         previous = None
         handled = None
+        dom_errors = []
+        last_reply = None
+        logged_empty = False
+        refresh_error_snapshot = False
+        poll_snapshot_at = started + _CHATGPT_POLL_DEBUG_DELAY
+        reason = "no_new_assistant"
         changed = started
         report = self._progress if self._progress is not None else print
         report(f"Waiting for {self.provider} response...")
@@ -491,36 +740,96 @@ class AutoDriver(BaseDriver):
             poll_deadline = min(deadline, start_deadline) if chatgpt and not reply_started else deadline
             if now >= poll_deadline:
                 break
+            take_snapshot = chatgpt and now >= poll_snapshot_at
+            if chatgpt and not take_snapshot:
+                poll_deadline = min(poll_deadline, poll_snapshot_at)
             try:
-                reply = self._read_response(deadline=poll_deadline)
-            except CDPTimeoutError:
-                if self._clock() < poll_deadline:
+                reply = self._read_response(deadline=poll_deadline, debug=take_snapshot or refresh_error_snapshot)
+            except CDPConnectionError as error:
+                if not chatgpt:
+                    if isinstance(error, CDPTimeoutError) and self._clock() >= poll_deadline:
+                        break
                     raise
-                break
+                previous = None
+                reason = "cdp_error"
+                dom_errors.append(f"DOM check {len(dom_errors) + 1}: {error}")
+                fatal = len(dom_errors) > _CHATGPT_DOM_ERROR_LIMIT
+                self._write_chatgpt_debug(reason, last_reply, started=started, event="poll exception",
+                                          error=error, fresh=fatal)
+                refresh_error_snapshot = True
+                if take_snapshot:
+                    poll_snapshot_at = float("inf")
+                if fatal:
+                    raise AutoTurnError(f"ChatGPT response DOM check failed {len(dom_errors)} times in a row",
+                                        diagnostics=dom_errors) from error
+                if not isinstance(error, CDPEvaluationError):
+                    self.close()
+                time.sleep(max(0, min(_RESPONSE_INTERVAL, poll_deadline - self._clock())))
+                continue
+            dom_errors.clear()
             now = self._clock()
-            new_reply = reply["count"] > self._baseline["count"]
             if chatgpt:
-                reply_id = reply.get("assistantId")
-                new_reply = new_reply or bool(reply_id and reply_id != self._baseline.get("assistantId"))
+                last_reply = reply
+                source = reply.get("candidateSource", "")
+                candidate_index = reply.get("candidateIndex", reply.get("assistantIndex", -1))
+                new_reply = candidate_index >= 0
                 code = reply.get("code", "")
-                text = code if prefer_code and code.strip() else reply["text"]
-                complete = not reply["busy"] and bool(text.strip())
+                text = reply["text"]
+                if prefer_code and contains_action_tag(code):
+                    text = fence_code_response(code)
+                elif prefer_code and contains_action_tag(text):
+                    text = fence_code_response(text)
+                complete = bool(text.strip())
                 reply_started = reply_started or reply["busy"] or new_reply
                 interruption = reply.get("interruption")
+                if not new_reply:
+                    reason = "no_new_assistant"
+                elif reply["busy"]:
+                    reason = "stop_still_visible"
+                elif interruption:
+                    reason = f"interruption_{interruption}"
+                elif not (text.strip() or code.strip()):
+                    reason = "empty_extract"
+                else:
+                    reason = "awaiting_idle_confirmation" if complete else "parse_rejected"
+                if take_snapshot:
+                    self._write_chatgpt_debug(reason, reply, started=started, event="poll snapshot", fresh=False)
+                    poll_snapshot_at = float("inf")
+                elif refresh_error_snapshot:
+                    self._write_chatgpt_debug("cdp_error", reply, started=started, event="poll recovered", fresh=False)
+                refresh_error_snapshot = False
                 if interruption in {"continue", "comparison"} and (new_reply or interruption == "comparison"):
                     marker = (interruption, reply["count"], reply["text"])
-                    if marker != handled and self._evaluate(_RESOLVE_CHATGPT_INTERRUPTION, interruption,
-                                                            deadline=deadline):
-                        handled = marker
+                    try:
+                        if marker != handled and self._evaluate(_RESOLVE_CHATGPT_INTERRUPTION, interruption,
+                                                                deadline=deadline):
+                            handled = marker
+                    except CDPConnectionError as error:
+                        self._write_chatgpt_debug("cdp_error", reply, started=started, event="poll exception",
+                                                  error=error)
+                        raise
                     previous = None
                 else:
                     handled = None
-                    snapshot = (reply["count"], reply_id, text) if new_reply and complete else None
+                    idle = not reply["busy"] and (reply.get("composerIdle") or not reply.get("streaming"))
+                    identity = (reply.get("path"), source, candidate_index, reply.get("assistantId"))
+                    snapshot = (identity, text) if new_reply and idle else None
                     if snapshot is not None and snapshot == previous:
-                        report(f"Response received in {now - started:.1f}s")
-                        return text
+                        if complete:
+                            if prefer_code and "@@@" in text:
+                                try:
+                                    parse_response(text, enforce_workflow=True)
+                                except ParseError as error:
+                                    self._write_chatgpt_debug("parse_rejected", reply, started=started,
+                                                              event="parse exception", error=error)
+                            report(f"Response received in {now - started:.1f}s")
+                            return text
+                        if not logged_empty and not (text.strip() or code.strip()):
+                            self._write_chatgpt_debug("empty_extract", reply, started=started, event="empty extraction")
+                            logged_empty = True
                     previous = snapshot
             else:
+                new_reply = reply["count"] > self._baseline["count"]
                 complete = not reply["busy"] and bool(reply["text"].strip())
                 snapshot = (reply["count"], reply["text"])
                 if snapshot != previous or reply["busy"]:
@@ -531,9 +840,12 @@ class AutoDriver(BaseDriver):
                     report(f"Response received in {now - started:.1f}s")
                     return reply["text"]
             next_deadline = min(deadline, start_deadline) if chatgpt and not reply_started else deadline
+            if chatgpt:
+                next_deadline = min(next_deadline, poll_snapshot_at)
             time.sleep(max(0, min(_RESPONSE_INTERVAL, next_deadline - self._clock())))
-        if chatgpt and not reply_started and start_deadline <= deadline:
-            raise ChatResponseTimeout(f"ChatGPT did not start responding within {self.start_timeout} seconds after sending")
         if chatgpt:
+            self._write_chatgpt_debug(reason, last_reply, started=started, event="response timeout")
+            if not reply_started and start_deadline <= deadline:
+                raise ChatResponseTimeout(f"ChatGPT did not start responding within {self.start_timeout} seconds after sending")
             raise ChatResponseTimeout(f"ChatGPT did not complete its response within {self.response_timeout} seconds")
         raise CDPConnectionError(f"Timed out waiting for a new {self.provider} reply")

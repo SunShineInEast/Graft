@@ -23,6 +23,10 @@ class CDPTimeoutError(CDPConnectionError):
     """A specific CDP request did not finish before its deadline."""
 
 
+class CDPEvaluationError(CDPConnectionError):
+    """A page evaluation failed or did not return a serializable value."""
+
+
 class AutoTurnError(CDPConnectionError):
     """An automatic turn that must end without resubmitting through the clipboard."""
 
@@ -81,6 +85,35 @@ def page_targets(port):
     if not isinstance(targets, list):
         raise CDPConnectionError("Expected a list of CDP targets")
     return [target for target in targets if isinstance(target, dict) and target.get("type") == "page"]
+
+
+def page_debugger_path(tab, port):
+    """Keep the selected page and its debugger socket paired."""
+    if tab.get("type") != "page":
+        raise ValueError("Expected a CDP page target")
+    path = debugger_path(tab["webSocketDebuggerUrl"], port, "page")
+    if path.rsplit("/", 1)[-1] != tab.get("id"):
+        raise ValueError("The debugger socket belongs to a different page")
+    return path
+
+
+def evaluate_value(connection, expression, **options):
+    """Evaluate in the page's current default context, including after navigation."""
+    response = connection.call("Runtime.evaluate", expression=expression, awaitPromise=False,
+                               returnByValue=True, **options)
+    if not isinstance(response, dict):
+        raise CDPEvaluationError("Runtime.evaluate returned an invalid response")
+    if "exceptionDetails" in response:
+        details = response["exceptionDetails"] or {}
+        exception = details.get("exception") or {}
+        description = exception.get("description") or details.get("text") or "JavaScript evaluation failed"
+        line, column = details.get("lineNumber"), details.get("columnNumber")
+        position = f" (line {line + 1}, column {column + 1})" if isinstance(line, int) and isinstance(column, int) else ""
+        raise CDPEvaluationError(f"Runtime.evaluate: {description}{position}")
+    result = response.get("result")
+    if not isinstance(result, dict) or "value" not in result:
+        raise CDPEvaluationError("Runtime.evaluate returned no value from the chat page")
+    return result["value"]
 
 
 def browser_connection(port):

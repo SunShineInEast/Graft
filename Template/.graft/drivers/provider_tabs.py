@@ -3,7 +3,7 @@
 import json
 from urllib.parse import urlsplit
 
-from drivers.cdp import CDPConnection, CDPConnectionError, debugger_path
+from drivers.cdp import CDPConnection, CDPConnectionError, evaluate_value, page_debugger_path
 from drivers.composer import PROVIDER_EDITORS
 from drivers.targets import matches_provider
 
@@ -15,7 +15,7 @@ def ordered_provider_tabs(port, tabs, provider, *, excluded=(), checkpoint=None)
         if not isinstance(key, str) or not key or key in excluded or not matches_provider(tab.get("url"), provider):
             continue
         try:
-            path = debugger_path(tab["webSocketDebuggerUrl"], port, "page")
+            path = page_debugger_path(tab, port)
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
         candidates.append((tab, path))
@@ -34,9 +34,8 @@ def ordered_provider_tabs(port, tabs, provider, *, excluded=(), checkpoint=None)
             checkpoint()
         try:
             with CDPConnection(port, path, timeout=0.75) as connection:
-                value = connection.call("Runtime.evaluate", expression=script, awaitPromise=False,
-                                        returnByValue=True, response_timeout=0.75)
-            if value.get("result", {}).get("value") is True:
+                ready = evaluate_value(connection, script, response_timeout=0.75)
+            if ready is True:
                 candidates.insert(0, candidates.pop(index))
                 break
         except CDPConnectionError:

@@ -6,12 +6,24 @@ import shlex
 
 _KINDS = "TREE|READ|SLICE|TAIL|FIND|WRITE|PATCH|RUN|STATE|UPDATE_GRAFT|SAY|ASK|DONE"
 _START = re.compile(rf"(@@@|<<<)({_KINDS}|SEARCH|REPLACE|END)\b")
+_ARGUMENT_ACTIONS = {"TREE", "READ", "SLICE", "TAIL", "FIND", "WRITE", "PATCH"}
 _FENCE = re.compile(r"(\x60{3,4})(?:[ \t]*[\w+.-]+)?[ \t]*")
 _MAX_RESPONSE_LINES = 600
 
 
 class ParseError(ValueError):
     """The response violates the GRAFT protocol."""
+
+
+def fence_code_response(response):
+    """Restore Markdown framing removed by a browser code widget."""
+    response = response.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    first = next((line.strip() for line in response.splitlines() if line.strip()), "")
+    if opening := _FENCE.fullmatch(first):
+        if len(opening[1]) == 4 and response.rstrip().split("\n")[-1].strip() == "```":
+            return response.rstrip() + "`"
+        return response
+    return "````text\n" + response + ("" if response.endswith("\n") else "\n") + "````"
 
 
 def _response_lines(response):
@@ -25,7 +37,8 @@ def _response_lines(response):
         lines.pop()
     first = next((index for index, line in enumerate(lines) if line.strip()), 0)
     if lines and (fence := _FENCE.fullmatch(lines[first].strip())):
-        if first == len(lines) - 1 or lines[-1].strip() != fence[1]:
+        closing = lines[-1].strip()
+        if first == len(lines) - 1 or (closing != fence[1] and not (len(fence[1]) == 4 and closing == "```")):
             raise ParseError("The outer Markdown code fence is not closed")
         return lines[first + 1:-1]
     return lines[first:]
@@ -103,6 +116,37 @@ def _parse_hunks(lines, index, prefix, suffix):
         index -= 1
 
 
+def _header_arguments(tag, prefix, kind, suffix):
+    return re.fullmatch(rf"{prefix}{kind}:[ \t]*(.*?){suffix}", tag)
+
+
+def _inline_run(tag, prefix, suffix):
+    return re.fullmatch(rf"{prefix}RUN{suffix}[ \t]+(.+?)[ \t]+{prefix}END{suffix}", tag)
+
+
+def contains_action_tag(response):
+    """Detect a complete action header without requiring the rest of its block."""
+    for line in response.removeprefix("\ufeff").splitlines():
+        tag = line.strip()
+        start = _START.match(tag)
+        if not start:
+            continue
+        prefix, kind = start.groups()
+        suffix = "@@@" if prefix == "@@@" else ">>>"
+        if kind in _ARGUMENT_ACTIONS:
+            argument = _header_arguments(tag, prefix, kind, suffix)
+            if argument or (kind == "TREE" and tag == f"{prefix}TREE{suffix}"):
+                try:
+                    _arguments(kind, argument[1].strip() if argument else "")
+                except ValueError:
+                    continue
+                return True
+        elif kind not in {"SEARCH", "REPLACE", "END"}:
+            if tag == f"{prefix}{kind}{suffix}" or (kind == "RUN" and _inline_run(tag, prefix, suffix)):
+                return True
+    return False
+
+
 def parse_response(response, *, enforce_workflow=False):
     lines = _response_lines(response)
     actions = []
@@ -120,9 +164,9 @@ def parse_response(response, *, enforce_workflow=False):
         suffix = "@@@" if prefix == "@@@" else ">>>"
         end = f"{prefix}END{suffix}"
         action = {"type": kind}
-        argument = re.fullmatch(rf"{prefix}{kind}:[ \t]*(.*?){suffix}", tag)
-        inline_run = kind == "RUN" and re.fullmatch(rf"{prefix}RUN{suffix}[ \t]+(.+?)[ \t]+{end}", tag)
-        if kind in {"TREE", "READ", "SLICE", "TAIL", "FIND", "WRITE", "PATCH"}:
+        argument = _header_arguments(tag, prefix, kind, suffix)
+        inline_run = kind == "RUN" and _inline_run(tag, prefix, suffix)
+        if kind in _ARGUMENT_ACTIONS:
             if not argument and not (kind == "TREE" and tag == f"{prefix}TREE{suffix}"):
                 raise ParseError(f"Line {index}: invalid {kind} tag")
             try:

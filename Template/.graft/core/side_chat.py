@@ -39,7 +39,8 @@ def answer_btw(commands, question, control):
                 with held(commands.auto_input, control):
                     target = connections.enter_context(commands.browser.side_tab(get_setting("cdp_port"), url))
                     driver = connections.enter_context(AutoDriver(target_id=target, checkpoint=control.checkpoint,
-                                                                  progress=commands.log.write, clock=control.clock))
+                                                                  progress=commands.log.write, clock=control.clock,
+                                                                  project_dir=commands.project_dir))
                     driver.page_command("Runtime.evaluate", expression="window.name = document.title = 'GRAFT-BTW'", returnByValue=True)
                     driver.attach_images(images)
                     driver.send_prompt(prompt)
