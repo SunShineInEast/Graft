@@ -44,6 +44,7 @@ class ChatResponseTimeout(AutoTurnError):
 
 
 CDP_COMMAND_TIMEOUT = 4
+CDP_INSERT_TIMEOUT = 30.0
 CDP_EVALUATE_TIMEOUT = 8
 _SOCKET_POLL = 0.2
 _MAX_MESSAGE = 8 * 1024 * 1024
@@ -325,7 +326,8 @@ class CDPConnection:
     def call(self, method, *, response_timeout=None, **params):
         if self._socket is None:
             raise CDPConnectionError(f"{method}: CDP WebSocket is closed")
-        limit = CDP_EVALUATE_TIMEOUT if method == "Runtime.evaluate" else CDP_COMMAND_TIMEOUT
+        limit = {"Runtime.evaluate": CDP_EVALUATE_TIMEOUT,
+                 "Input.insertText": CDP_INSERT_TIMEOUT}.get(method, CDP_COMMAND_TIMEOUT)
         deadline = time.monotonic() + (limit if response_timeout is None else min(response_timeout, limit))
         self._next_id += 1
         request_id = self._next_id

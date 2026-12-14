@@ -24,6 +24,7 @@ from core.work import ConsoleBroker
 from drivers.auto import AutoDriver, ContextWindowFull
 from drivers.cdp import AutoTurnError, CDPConnectionError, CDPTimeoutError, ChatResponseTimeout, PromptSubmissionError
 from drivers.provider_ui import READ_UI, RETRY_UI
+from drivers.composer import prompt_chunks, insertion_status, CHATGPT_END, CLICK_SEND
 
 
 ASK = "@@@ASK@@@\nChọn màu nào?\n@@@END@@@"
@@ -33,6 +34,14 @@ UPDATE = "@@@UPDATE_GRAFT@@@\n## [TRACE]\n- saved note\n@@@END@@@"
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_chunk_boundaries_and_lossless_unicode(self):
+        for text in ("", "a" * 3000, "b" * 3001, "😀" * 2999 + "\r\nend",
+                     "nội dung\n" * 2400, "a\n" + "c" * 8000):
+            chunks = list(prompt_chunks(text))
+            self.assertEqual("".join(chunks), text)
+            self.assertTrue(all(0 < len(part) <= 3000 for part in chunks))
+        self.assertEqual(list(prompt_chunks("line\n" + "x" * 3000)), ["line\n", "x" * 3000])
+
     def test_chatgpt_fences(self):
         for count in (3, 4):
             raw = chr(96) * 4 + "text\r\n" + ASK + "\r\n" + chr(96) * count
@@ -101,6 +110,134 @@ class Project(unittest.TestCase):
 
     def logs(self):
         return self.shell.log.path.read_text(encoding="utf-8")
+
+    def test_large_insert_uses_sequential_cdp_calls(self):
+        d = self.driver
+        d._connection = Mock()
+        text = "file contents\n" * 1500
+        d._evaluate = Mock(side_effect=lambda script, **kw: True if script == CHATGPT_END else {"innerText": text})
+        with patch("drivers.auto.time.sleep") as sleep:
+            self.assertEqual(d._insert_prompt(text), text)
+        calls = d._connection.call.call_args_list
+        self.assertEqual([c.kwargs["text"] for c in calls], list(prompt_chunks(text)))
+        self.assertTrue(all(c.args == ("Input.insertText",) and c.kwargs["response_timeout"] >= 30 for c in calls))
+        self.assertEqual(sum(c.args == (0.05,) for c in sleep.call_args_list), len(calls) - 1)
+        self.assertEqual([c.args[0] for c in d._evaluate.call_args_list[:-1]], [CHATGPT_END] * (len(calls) - 1))
+
+    def test_timeout_reconnects_and_sends_recovered_draft(self):
+        for provider in ("chatgpt", "gemini"):
+            for size in (800, 1000):
+                with self.subTest(provider=provider, size=size):
+                    d = self.driver
+                    d.provider = provider
+                    d._page_path = "/devtools/page/original"
+                    old = d._connection = Mock()
+                    old.call.side_effect = CDPTimeoutError("Input.insertText: CDP timed out")
+                    ready = {"ready": True, "draft": False, "baseline": {"busy": False, "count": 0, "text": ""}}
+                    d._settled_chatgpt_composer = Mock(return_value=ready)
+                    d._focus_chatgpt = Mock()
+                    d._wait_chatgpt_send = Mock(return_value={"state": "ready"})
+                    d._verify_chatgpt_send = Mock(return_value=True)
+                    clicked = []
+                    def evaluate(script, prompt=None, **options):
+                        if script == insertion_status(provider):
+                            return {"ready": True, "draft": "x" * size}
+                        if script == CLICK_SEND:
+                            clicked.append(provider)
+                            return {"ready": True}
+                        if isinstance(prompt, dict) and prompt.get("mode"):
+                            self.assertEqual(prompt["draft"], "x" * size)
+                            clicked.append(provider)
+                            return {"state": "clicked"}
+                        return ready
+                    d._evaluate = Mock(side_effect=evaluate)
+                    with patch("drivers.auto.CDPConnection") as reopen:
+                        d.send_prompt("x" * 1000)
+                        reopen.assert_called_once_with(d.port, d._page_path)
+                    self.assertEqual(clicked, [provider])
+                    old.call.assert_called_once()
+                    old.close.assert_called_once()
+
+    def test_intermediate_timeout_continues_without_duplicate(self):
+        d = self.driver
+        old = d._connection = Mock()
+        old.call.side_effect = CDPTimeoutError("slow")
+        d._page_path = "/devtools/page/one"
+        text = "a" * 3000 + "last"
+        d._evaluate = Mock(side_effect=[{"draft": "a" * 3000, "ready": True}, True, {"draft": text}])
+        with patch("drivers.auto.CDPConnection") as reopen, patch("drivers.auto.time.sleep"):
+            self.assertEqual(d._insert_prompt(text), text)
+            self.assertEqual(reopen.return_value.call.call_args.kwargs["text"], "last")
+
+    def test_short_or_disabled_draft_cleared_before_one_retry(self):
+        for size, enabled in ((79, True), (749, False)):
+            d = self.driver
+            d._connection = Mock()
+            d._connection.call.side_effect = CDPTimeoutError("slow")
+            d._page_path = "/devtools/page/one"
+            clock = [0.0]
+            d._clock = lambda: clock[0]
+            d._diagnose_failure = Mock()
+            d._settled_chatgpt_composer = Mock(side_effect=[
+                {"draft": flag, "baseline": {"count": 0, "text": "", "busy": False}} for flag in (False, True)])
+            d._focus_chatgpt = Mock()
+            def sample(*args, **kwargs):
+                clock[0] += 0.5
+                return {"ready": enabled, "draft": "x" * (size if clock[0] <= 1.5 else 1000)}
+            d._evaluate = Mock(side_effect=sample)
+            d._wait_chatgpt_send = Mock(return_value={"state": "submitted", "started": True})
+            with patch("drivers.auto.CDPConnection") as reopened, patch("drivers.auto.time.sleep"):
+                d.send_prompt("x" * 1000)
+                self.assertEqual(d._settled_chatgpt_composer.call_count, 2)
+                self.assertEqual([c.args[0] for c in reopened.return_value.key.call_args_list], ["a", "Backspace"])
+                self.assertEqual(d._evaluate.call_args.args[0], insertion_status("chatgpt"))
+
+    def test_prosemirror_late_inner_text_with_empty_value(self):
+        d = self.driver
+        d._connection = Mock()
+        prompt = " first line\r\nsecond line "
+        rendered = "first line\n\nsecond line"
+        d._evaluate = Mock(side_effect=[{"innerText": "", "value": ""},
+                                        {"innerText": rendered, "value": "", "ready": False}])
+        with patch("drivers.auto.time.sleep") as sleep:
+            self.assertEqual(d._insert_prompt(prompt), rendered)
+            sleep.assert_called_once_with(0.15)
+        d._connection.call.assert_called_once()
+
+    def test_retention_thresholds(self):
+        d = self.driver
+        for size, enabled in ((750, False), (80, True)):
+            d._evaluate = Mock(return_value={"innerText": "x" * size, "value": "", "ready": enabled})
+            self.assertEqual(d._retained_chatgpt_draft("x" * 1000), "x" * size)
+
+    def test_failed_retention_logs_lengths_after_retry(self):
+        d = self.driver
+        d._diagnose_failure = Mock()
+        d._submit = Mock(side_effect=d._retained_chatgpt_draft)
+        d._evaluate = Mock(return_value={"innerText": "short", "value": "", "sendDisabled": True})
+        ticks = iter(range(100))
+        d._clock = lambda: next(ticks)
+        with patch("drivers.auto.time.sleep"), self.assertRaises(PromptSubmissionError):
+            d.send_prompt("secret" * 100)
+        self.assertEqual(d._submit.call_count, 2)
+        data = json.loads((self.folder / "logs/chatgpt_poll_debug.json").read_text(encoding="utf-8"))
+        for name, value in {"expected_length": 600, "innerText_length": 5, "value_length": 0,
+                            "send_disabled": True}.items():
+            self.assertEqual(data[name], value)
+            self.assertIn(f"{name}={value}", self.logs())
+        self.assertNotIn("secret", self.logs())
+
+    def test_retry_exhaustion_and_ambiguous_send(self):
+        d = self.driver
+        d._diagnose_failure = Mock()
+        d._submit = Mock(side_effect=CDPConnectionError("failed"))
+        with self.assertRaises(CDPConnectionError):
+            d.send_prompt("task")
+        self.assertEqual(d._submit.call_count, 2)
+        d._submit = Mock(side_effect=AutoTurnError("ambiguous"))
+        with self.assertRaises(AutoTurnError):
+            d.send_prompt("task")
+        d._submit.assert_called_once()
 
     def document(self):
         return (self.folder / "GRAFT.md").read_text(encoding="utf-8")

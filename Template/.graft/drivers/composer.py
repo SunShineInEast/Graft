@@ -16,11 +16,13 @@ PROVIDER_EDITORS = {
 _EDITOR = """
     const visible = element => element && element.getClientRects().length > 0 &&
         getComputedStyle(element).visibility === 'visible';
-    const primary = provider.primary ? document.querySelector(provider.primary) : null;
-    const candidates = [primary, ...document.querySelectorAll(provider.editor)].filter(Boolean);
+    const primary = provider.primary ? Array.from(document.querySelectorAll(provider.primary)).find(visible) : null;
+    const active = provider.primary && document.activeElement?.closest('[contenteditable="true"]');
+    const candidates = [primary, active, ...document.querySelectorAll(provider.editor)].filter(Boolean);
     const editor = candidates.find(visible);
     const busy = Boolean(document.querySelector(provider.stop));
-    const content = element => element.value ?? element.textContent ?? '';
+    const content = element => element instanceof HTMLTextAreaElement ? element.value :
+        (element.innerText?.trim() ? element.innerText : element.textContent || element.value || '');
 """
 
 _SET_TEXT = """
@@ -79,33 +81,32 @@ def prepare_composer(read_response):
     """
 
 
-FILL_COMPOSER = _EDITOR + _SET_TEXT + """
-    if (!editor || busy) return {graftError: 'The composer became unavailable before inserting the prompt'};
-    editor.focus();
-    clearDraft();
-    let inserted = false;
-    try {
-        inserted = document.execCommand('insertText', false, prompt);
-    } catch (error) {
-        // Use a native setter or plain DOM nodes, then notify the app.
-    }
-    if (!inserted || !content(editor).trim()) {
-        setText(prompt);
-        notify('insertText', prompt);
-    }
-    if (!content(editor).trim()) return {graftError: 'Could not fill the chat editor'};
-    return true;
-"""
+def prompt_chunks(text):
+    """Preserve every character, preferring complete lines within the CDP budget."""
+    start = 0
+    while start < len(text):
+        end = min(start + 3000, len(text))
+        if end < len(text):
+            newline = text.rfind("\n", start, end)
+            if newline >= start:
+                end = newline + 1
+            elif text[end - 1:end + 1] == "\r\n":
+                end -= 1
+        yield text[start:end]
+        start = end
 
 
-_CLICK_SEND = """
-    if (busy) return {graftError: 'A reply started before GRAFT could submit the prompt'};
-    if (!editor || !content(editor).trim()) return {ready: false, reason: 'the composer is empty or unavailable'};
-    const scope = editor.closest('form, input-area-v2, input-area');
+_GEMINI_BUTTONS = """
+    const scope = editor?.closest('form, input-area-v2, input-area');
     const local = scope?.querySelectorAll(provider.send);
     const sendCandidates = local?.length ? local : document.querySelectorAll(provider.send);
     const buttons = Array.from(sendCandidates).filter(visible);
     const button = buttons.find(item => !item.disabled && item.getAttribute('aria-disabled') !== 'true');
+"""
+
+_CLICK_SEND = _GEMINI_BUTTONS + """
+    if (busy) return {graftError: 'A reply started before GRAFT could submit the prompt'};
+    if (!editor || !content(editor).trim()) return {ready: false, reason: 'the composer is empty or unavailable'};
     if (button) {
         button.click();
         return {ready: true};
@@ -157,11 +158,11 @@ CHATGPT_FOCUSED = _EDITOR + """
 """
 
 _CHATGPT_DRAFT = """
-    const draft = editor?.value ?? editor?.innerText ?? editor?.textContent ?? '';
+    const draft = editor ? content(editor) : '';
     const normalizeDraft = text => text.replace(/\\s+/g, ' ').trim();
 """
 
-CHATGPT_PASTE_STATUS = _EDITOR + _CHATGPT_DRAFT + """
+PASTE_STATUS = _EDITOR + _CHATGPT_DRAFT + """
     if (!editor) return 'unavailable';
     const current = normalizeDraft(draft);
     if (current === normalizeDraft(prompt)) return 'verified';
@@ -207,6 +208,38 @@ _CHATGPT_BUTTONS = CHATGPT_COMPOSER_SCOPE + """
     }
 """
 
+CHATGPT_END = _EDITOR + """
+    if (!editor || busy) return false;
+    editor.focus();
+    if (editor instanceof HTMLTextAreaElement) {
+        editor.setSelectionRange(editor.value.length, editor.value.length);
+    } else {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+    }
+    return document.activeElement === editor || editor.contains(document.activeElement);
+"""
+
+
+def insertion_status(provider):
+    """Inspect without clicking. A lost CDP acknowledgement may follow a successful edit."""
+    if provider == "chatgpt":
+        return _EDITOR + _CHATGPT_DRAFT + _CHATGPT_BUTTONS + """
+            const send = namedButton || named.find(visible);
+            return {ready: Boolean(namedButton) && !busy, draft,
+                    innerText: editor?.innerText || '', value: editor?.value || '',
+                    sendDisabled: send ? disabled(send) : null};
+        """
+    buttons = _GEMINI_BUTTONS
+    return _EDITOR + _CHATGPT_DRAFT + _REQUIRE_READY + buttons + """
+        return {ready: Boolean(button), draft};
+    """
+
+
 _CHATGPT_SUBMISSION = """
     const users = document.querySelectorAll(provider.users);
     const assistants = document.querySelectorAll(provider.responses);
@@ -226,7 +259,8 @@ CHATGPT_POST_SEND = _EDITOR + _CHATGPT_SUBMISSION + """
 CHATGPT_SEND = _EDITOR + _CHATGPT_DRAFT + _CHATGPT_SUBMISSION + _CHATGPT_BUTTONS + """
     if (submitted) return {state: 'submitted', started};
     if (!editor || !draft.trim()) return {state: 'unavailable'};
-    if (prompt.mode && normalizeDraft(draft) !== normalizeDraft(prompt.draft)) return {state: 'draft-changed'};
+    if (prompt.mode && normalizeDraft(draft) !== normalizeDraft(prompt.draft) &&
+        normalizeDraft(draft) !== normalizeDraft(prompt.expected)) return {state: 'draft-changed'};
     const button = findSendButton();
     function focusInput() {
         editor.focus();

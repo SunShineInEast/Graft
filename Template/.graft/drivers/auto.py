@@ -9,12 +9,13 @@ from core.parser import ParseError, contains_action_tag, fence_code_response, pa
 from core.project_files import resolve_project_path, write_text_atomic
 from core.supervisor import Supervisor
 from drivers.base import BaseDriver
-from drivers.cdp import (CDP_EVALUATE_TIMEOUT, AutoTurnError, CDPConnection, CDPConnectionError, CDPEvaluationError,
+from drivers.cdp import (CDP_EVALUATE_TIMEOUT, CDP_INSERT_TIMEOUT, AutoTurnError, CDPConnection, CDPConnectionError, CDPEvaluationError,
                          CDPTimeoutError, ChatResponseTimeout, PromptSubmissionError, browser_connection,
                          close_provider_tabs, evaluate_value, page_targets)
-from drivers.composer import (CHATGPT_BUTTON_DIAGNOSTICS, CHATGPT_COMPOSER_SCOPE, CHATGPT_FOCUSED, CHATGPT_PASTE_STATUS,
-                              CHATGPT_POST_SEND, CHATGPT_SEND, CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD,
-                              PROVIDER_EDITORS, UPLOAD_READY_TO_SEND, locate_chatgpt, prepare_composer)
+from drivers.composer import (CHATGPT_BUTTON_DIAGNOSTICS, CHATGPT_COMPOSER_SCOPE, CHATGPT_END, CHATGPT_FOCUSED,
+                              CHATGPT_POST_SEND, CHATGPT_SEND, CLICK_SEND, FOCUS_COMPOSER, OPEN_UPLOAD, PASTE_STATUS,
+                              PROVIDER_EDITORS, UPLOAD_READY_TO_SEND, insertion_status, locate_chatgpt, prepare_composer,
+                              prompt_chunks)
 from drivers.provider_tabs import ordered_provider_tabs
 from drivers.provider_ui import CONTEXT_GUARD, READ_UI, RETRY_UI, UI_STATUS
 from drivers.targets import PROVIDER_PAGES, matches_provider
@@ -265,6 +266,12 @@ _CHATGPT_POLL_DEBUG_PATH = ".graft/logs/chatgpt_poll_debug.json"
 _CHATGPT_POLL_DEBUG_DELAY = 5.0
 
 
+class RetentionError(PromptSubmissionError):
+    def __init__(self, metrics):
+        super().__init__("chatgpt did not retain the pasted prompt")
+        self.metrics = metrics
+
+
 class ContextWindowFull(AutoTurnError):
     """The current conversation no longer accepts messages."""
 
@@ -455,7 +462,7 @@ class AutoDriver(BaseDriver):
             self._record_runtime_error(error)
             raise
 
-    def _write_chatgpt_debug(self, reason, last_reply, *, started, event, error=None, fresh=True):
+    def _write_chatgpt_debug(self, reason, last_reply, *, started, event, error=None, fresh=True, metrics=None):
         if self._project_dir is None:
             return
         write_event = self._progress if self._progress is not None else LiveLog(self._project_dir).write
@@ -495,6 +502,9 @@ class AutoDriver(BaseDriver):
         }
         if error is not None:
             poll["error"] = str(error)
+        if metrics:
+            poll.update(metrics)
+            event += " " + " ".join(f"{key}={value}" for key, value in metrics.items())
         snapshots = [(_CHATGPT_POLL_DEBUG_PATH, poll)] if event != "empty extraction" else []
         if event in {"empty extraction", "response timeout"}:
             snapshots.append((_CHATGPT_DEBUG_PATH, diagnostic))
@@ -604,27 +614,67 @@ class AutoDriver(BaseDriver):
         if self._evaluate(CHATGPT_FOCUSED, retry_timeout=True) is not True:
             raise PromptSubmissionError("ChatGPT composer did not receive focus")
 
-    def _insert_chatgpt(self, prompt):
-        self._connection.call("Input.insertText", text=prompt)
-        status = self._evaluate(CHATGPT_PASTE_STATUS, prompt, retry_timeout=True)
-        if status == "verified":
-            time.sleep(0.4)
-            status = self._evaluate(CHATGPT_PASTE_STATUS, prompt, retry_timeout=True)
-        return status
+    def _retained_chatgpt_draft(self, prompt):
+        def normalized(text):
+            return " ".join(text.split())
+
+        expected = len(normalized(prompt))
+        deadline = self._clock() + 1.5
+        script = insertion_status("chatgpt")
+        while True:
+            sample = self._evaluate(script, deadline=deadline)
+            draft = sample.get("draft") or sample.get("innerText") or sample.get("value", "")
+            actual = len(normalized(draft))
+            if actual and (actual * 4 >= expected * 3 or
+                           (sample.get("ready") and len("".join(draft.split())) >= 80)):
+                return draft
+            remaining = deadline - self._clock()
+            if remaining <= 0.15:
+                break
+            time.sleep(0.15)
+        raise RetentionError({
+            "expected_length": expected, "innerText_length": len(normalized(sample.get("innerText", ""))),
+            "value_length": len(normalized(sample.get("value", ""))), "send_disabled": sample.get("sendDisabled"),
+        })
+
+    def _insert_prompt(self, prompt):
+        inserted = 0
+        for chunk in prompt_chunks(prompt):
+            if inserted:
+                time.sleep(0.05)
+            self._checkpoint()
+            if inserted and self.provider == "chatgpt" and self._evaluate(CHATGPT_END) is not True:
+                raise PromptSubmissionError("Could not move the ChatGPT caret to the end")
+            inserted += len(chunk)
+            try:
+                self._connection.call("Input.insertText", text=chunk, response_timeout=CDP_INSERT_TIMEOUT)
+            except CDPTimeoutError:
+                # CDPConnection.call closes the socket on timeout. Reattach to the same tab.
+                self.close()
+                self.activate_tab()
+                if self.provider == "chatgpt" and inserted == len(prompt):
+                    return self._retained_chatgpt_draft(prompt)
+                status = self._poll_composer(insertion_status(self.provider), _SEND_TIMEOUT)
+                draft = status.get("draft", "")
+                if inserted < len(prompt) and draft.split() == prompt[:inserted].split():
+                    continue
+                if status["ready"] and len(draft) * 5 >= len(prompt) * 4:
+                    if self._progress:
+                        self._progress(f"[CHAT] Insert timeout recovered ({len(draft)}/{len(prompt)} characters)")
+                    return draft
+                raise
+        if self.provider == "chatgpt":
+            return self._retained_chatgpt_draft(prompt)
+        status = self._evaluate(PASTE_STATUS, prompt, retry_timeout=True)
+        if status != "verified":
+            raise PromptSubmissionError(f"{self.provider} did not retain the pasted prompt")
+        return prompt
 
     def _paste_chatgpt(self, prompt, *, clear_draft):
         if clear_draft:
             self._connection.key("a", "KeyA", 65, modifiers=2)
             self._connection.key("Backspace", "Backspace", 8)
-        status = self._insert_chatgpt(prompt)
-        if status in {"empty", "unavailable"}:
-            time.sleep(0.5)
-            self._focus_chatgpt(self._settled_chatgpt_composer())
-            status = self._evaluate(CHATGPT_PASTE_STATUS, prompt, retry_timeout=True)
-            if status == "empty":
-                status = self._insert_chatgpt(prompt)
-        if status != "verified":
-            raise PromptSubmissionError("ChatGPT did not retain the pasted prompt after checking the composer")
+        return self._insert_prompt(prompt)
 
     def _send_chatgpt(self, prompt):
         self._chatgpt_sent_at = None
@@ -638,7 +688,7 @@ class AutoDriver(BaseDriver):
         if self._baseline.get("issue") == "rate_limited":
             raise AutoTurnError("chatgpt: rate_limited")
         self._focus_chatgpt(ready)
-        self._paste_chatgpt(prompt, clear_draft=ready["draft"])
+        draft = self._paste_chatgpt(prompt, clear_draft=ready["draft"])
         if self._images_pending and not self._poll_composer(UPLOAD_READY_TO_SEND, 15, retry_timeout=True)["ready"]:
             raise CDPConnectionError("ChatGPT did not finish preparing the image attachment")
         button_mode = "mouse"
@@ -652,7 +702,7 @@ class AutoDriver(BaseDriver):
                     return
                 mode = button_mode if button["state"] == "ready" else "enter"
                 started = self._clock()
-                outcome = self._composer_step(CHATGPT_SEND, {**baseline, "mode": mode, "draft": prompt},
+                outcome = self._composer_step(CHATGPT_SEND, {**baseline, "mode": mode, "draft": draft, "expected": prompt},
                                               deadline=started + _CHATGPT_POST_SEND_TIMEOUT)
                 state = outcome["state"]
                 if state == "submitted":
@@ -721,13 +771,31 @@ class AutoDriver(BaseDriver):
         return False
 
     def send_prompt(self, prompt):
+        started = self._clock()
         try:
-            self._submit(prompt)
+            try:
+                self._submit(prompt)
+            except CDPConnectionError as error:
+                if isinstance(error, AutoTurnError) and not isinstance(error, PromptSubmissionError):
+                    raise
+                self._diagnose_failure(error)
+                if self._progress:
+                    self._progress("[CHAT] Retrying prompt once with a cleared composer")
+                self._checkpoint()
+                self.close()
+                self._submit(prompt)
         except ContextWindowFull:
+            raise
+        except RetentionError as error:
+            self._write_chatgpt_debug("retention_failed", None, started=started, event="Retention failed",
+                                      error=error, fresh=False, metrics=error.metrics)
+            self._diagnose_failure(error)
             raise
         except CDPConnectionError as error:
             self._diagnose_failure(error)
             raise
+        finally:
+            self._images_pending = False
 
     def _submit(self, prompt):
         self.activate_tab()
@@ -739,8 +807,6 @@ class AutoDriver(BaseDriver):
                 if self._chatgpt_runtime_errors:
                     self._write_chatgpt_debug("cdp_error", None, started=started, event="send exception", error=error)
                 raise
-            finally:
-                self._images_pending = False
             return
         prepared = self._poll_composer(prepare_composer(self._response_script()), _READY_TIMEOUT, retry_timeout=True)
         if not prepared["ready"]:
@@ -748,19 +814,23 @@ class AutoDriver(BaseDriver):
         self._baseline = self._validate_response(prepared.get("baseline"))
         if self._baseline.get("issue") == "rate_limited":
             raise AutoTurnError("gemini: rate_limited")
-        if self._evaluate(FILL_COMPOSER, prompt) is not True:
-            raise CDPConnectionError(f"Could not fill the {self.provider} chat editor")
+        self._insert_prompt(prompt)
 
         wait_time = 15 if self._images_pending else _SEND_TIMEOUT
-        self._images_pending = False
-        submitted = self._poll_composer(CLICK_SEND, wait_time)
+        try:
+            submitted = self._poll_composer(CLICK_SEND, wait_time)
+        except CDPConnectionError as error:
+            raise AutoTurnError(f"Could not confirm Gemini submission: {error}") from error
         if submitted["ready"]:
             return
         enter = submitted.get("enter") is True
         if self.provider == "gemini":
             enter = self._evaluate(FOCUS_COMPOSER) is True
         if enter:
-            self._connection.key("Enter", "Enter", 13)
+            try:
+                self._connection.key("Enter", "Enter", 13)
+            except CDPConnectionError as error:
+                raise AutoTurnError(f"Could not confirm Gemini submission: {error}") from error
             return
         raise CDPConnectionError(f"Could not send the {self.provider} prompt: {submitted.get('reason')}")
 
