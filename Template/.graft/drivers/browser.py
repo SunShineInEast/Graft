@@ -288,8 +288,6 @@ class BrowserManager:
             if not self._position_managed_window(visible=True):
                 raise BrowserError("The CDP port is in use without a managed GRAFT window")
 
-    show_browser_for_login = show_browser
-
     def hide_browser(self):
         if not self._position_managed_window(visible=False):
             raise BrowserError("No managed GRAFT Edge window is running")

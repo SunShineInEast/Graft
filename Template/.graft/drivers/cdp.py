@@ -12,6 +12,7 @@ from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
+from drivers.selectors import FILE_INPUTS
 from drivers.targets import matches_provider
 
 
@@ -208,7 +209,7 @@ class CDPConnection:
 
     def set_file_inputs(self, files):
         root = self.call("DOM.getDocument", depth=0)["root"]["nodeId"]
-        for selector in ('input[type="file"][accept*="image"]', 'input[type="file"]'):
+        for selector in FILE_INPUTS:
             node = self.call("DOM.querySelector", nodeId=root, selector=selector)["nodeId"]
             if node:
                 self.call("DOM.setFileInputFiles", nodeId=node, files=[str(path) for path in files])

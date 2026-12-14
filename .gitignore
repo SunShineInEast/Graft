@@ -1,4 +1,9 @@
-﻿sandbox/
+sandbox/
 __pycache__/
-*.pyc
-.graft/logs/
+*.py[cod]
+**/.graft/logs/*
+!**/.graft/logs/.gitkeep
+.venv/
+venv/
+.vscode/
+.idea/

@@ -4,7 +4,8 @@ import json
 from urllib.parse import urlsplit
 
 from drivers.cdp import CDPConnection, CDPConnectionError, evaluate_value, page_debugger_path
-from drivers.composer import PROVIDER_EDITORS
+from drivers.dom_scripts import load_script
+from drivers.selectors import PROVIDERS
 from drivers.targets import matches_provider
 
 
@@ -25,10 +26,9 @@ def ordered_provider_tabs(port, tabs, provider, *, excluded=(), checkpoint=None)
     # Prefer an existing conversation, then check that its composer is actually loaded.
     prefix = "/app/" if provider == "gemini" else "/c/"
     candidates.sort(key=lambda candidate: not urlsplit(candidate[0]["url"]).path.startswith(prefix))
-    selector = ("#prompt-textarea, " if provider == "chatgpt" else "") + PROVIDER_EDITORS[provider]
-    script = f"""document.readyState !== 'loading' &&
-        Array.from(document.querySelectorAll({json.dumps(selector)})).some(element =>
-            element.getClientRects().length && getComputedStyle(element).visibility === 'visible')"""
+    selectors = PROVIDERS[provider]
+    selector = ", ".join(filter(None, (selectors.get("primary"), selectors["editor"])))
+    script = f"{load_script('tab_ready')}({json.dumps(selector)})"
     for index, (_, path) in enumerate(candidates):
         if checkpoint is not None:
             checkpoint()

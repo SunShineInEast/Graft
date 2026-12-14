@@ -1,4 +1,4 @@
-﻿# GRAFT Project Rules (Codex Instructions)
+# GRAFT Project Rules (Codex Instructions)
 
 ## 1. Mục tiêu dự án
 Xây dựng GRAFT — công cụ điều phối lập trình cục bộ (Web-Brain – Local-Hands) bằng Python, kết nối Web AI (Gemini, ChatGPT, Qwen) với thư mục dự án trên Windows thông qua file trạng thái `.graft/GRAFT.md`.

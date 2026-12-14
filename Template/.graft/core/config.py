@@ -72,7 +72,7 @@ def load_settings():
     with _LOCK:
         settings, needs_save = _read()
         for key in ("auto_launch_browser", "background_browser", "browser_profile_dir", "open_log_window",
-                    "allowed_commands", "local_supervisor_url", "local_supervisor_model", "afk_auto_ask"):
+                    "local_supervisor_url", "local_supervisor_model", "afk_auto_ask"):
             value = settings[key]
             if type(value) is not type(DEFAULT_SETTINGS[key]):
                 raise ConfigError(f"Invalid type for {key} in settings.json")

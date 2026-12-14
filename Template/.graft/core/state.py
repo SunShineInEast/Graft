@@ -76,24 +76,6 @@ def _parse_sections(text, headings):
     return sections
 
 
-def _legacy_sections(text):
-    sections = _DEFAULTS.copy()
-    layout = re.search(r"(?m)^# Phần 2\. Giao thức phản hồi\s*$|^## Giao thức phản hồi\s*$", text)
-    if not layout:
-        raise StateError("GRAFT.md is missing ## [RULES] Workflow Protocol")
-    notes = text[:layout.start()]
-    previous = list(re.finditer(r"(?m)^## (?:([1-4])\. |Trạng thái hiện tại)[^\r\n]*", notes))
-    mapping = {"1": "SPEC", "3": "CONTRACTS", "4": "TRACE", None: "TRACE"}
-    for index, match in enumerate(previous):
-        key = mapping.get(match[1])
-        if key:
-            end = previous[index + 1].start() if index + 1 < len(previous) else len(notes)
-            body = notes[match.end():end].strip().replace("\r\n", "\n")
-            if body:
-                sections[key] = body
-    return sections
-
-
 def _load(project_root):
     try:
         path = resolve_project_path(project_root, ".graft/GRAFT.md")
@@ -108,10 +90,9 @@ def _load(project_root):
     headings = _headings(original)
     eol = "\r\n" if "\r\n" in original else "\n"
     fixed = ("# GRAFT\n\n" + RULES.rstrip() + "\n\n").replace("\n", eol)
-    if headings:
-        sections = {**_DEFAULTS, **_parse_sections(original, headings)}
-    else:
-        sections = _legacy_sections(original) if original else _DEFAULTS.copy()
+    if original and not headings:
+        raise StateError("GRAFT.md is missing ## [RULES] Workflow Protocol")
+    sections = {**_DEFAULTS, **_parse_sections(original, headings)}
     return path, original, fixed, sections, eol
 
 
@@ -220,10 +201,6 @@ def has_open_plan(project_root):
 
 def parse_state_update(state_block):
     text = state_block.replace("\r\n", "\n").replace("\r", "\n").strip()
-    old_headings = {"1. Tổng quan dự án": "SPEC", "3. Kiến trúc & Ghi chú kỹ thuật": "CONTRACTS",
-                    "4. Tiến độ & Bước tiếp theo": "TRACE"}
-    for title, key in old_headings.items():
-        text = re.sub(rf"(?m)^## {re.escape(title)}[ \t]*$", f"## [{key}]", text)
     headings = _headings(text)
     if not headings or headings[0][1] != 0:
         raise StateError("UPDATE_GRAFT must start with a live project heading, such as ## [SPEC]")

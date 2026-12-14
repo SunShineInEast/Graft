@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from core.bug_logger import BugLog
@@ -30,6 +31,11 @@ def _task_options(parser):
 
 
 def main():
+    if sys.platform != "win32":
+        print("GRAFT v0.9.0 supports Windows 10/11 only (Edge CDP and Windows Console APIs).",
+              file=sys.stderr)
+        return 1
+
     parser = argparse.ArgumentParser(description="Manage GRAFT project settings.")
     parser.add_argument("--mode", choices=("semi", "auto"), help="Save the startup mode.")
     parser.add_argument("--provider", choices=("gemini", "chatgpt"), help="Save the startup provider.")

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -25,9 +25,12 @@ from core.repo_map import build_repo_map
 from core.repl import Repl
 from core.shell import ShellCommands
 from core.work import ChatHistory, ConsoleBroker
+from drivers import composer, selectors
 from drivers.auto import AutoDriver, ContextWindowFull
 from drivers.cdp import AutoTurnError, CDPConnectionError, CDPTimeoutError, ChatResponseTimeout, PromptSubmissionError
+from drivers.dom_scripts import load_script
 from drivers.provider_ui import READ_UI, RETRY_UI
+from drivers.targets import PROVIDER_PAGES
 from drivers.composer import prompt_chunks, insertion_status, CHATGPT_END, CLICK_SEND
 
 
@@ -35,6 +38,69 @@ ASK = "@@@ASK@@@\nChọn màu nào?\n@@@END@@@"
 DONE = "@@@DONE@@@"
 WRITE = "@@@WRITE: note.txt@@@\nhello\n@@@END@@@"
 UPDATE = "@@@UPDATE_GRAFT@@@\n## [TRACE]\n- saved note\n@@@END@@@"
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_unsupported_platform_stops_before_cli_or_browser(self):
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
+                    patch.object(sys, "argv", ["graft.py", "--help"]), \
+                    patch.object(graft, "BrowserManager") as browser, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(graft.main(), 1)
+                browser.assert_not_called()
+                for part in ("v0.9.0", "Windows 10/11", "Edge CDP", "Windows Console APIs"):
+                    self.assertIn(part, err.getvalue())
+
+    def test_dom_assets_are_utf8_and_used_in_composed_steps(self):
+        folder = TEMPLATE / "drivers" / "dom"
+        scripts = {
+            "provider_status": (READ_UI, RETRY_UI),
+            "context_window": (READ_UI, RETRY_UI),
+            "editor": (CLICK_SEND, CHATGPT_END, insertion_status("chatgpt")),
+            "chatgpt_buttons": (composer.CHATGPT_SEND, insertion_status("chatgpt")),
+            "gemini_buttons": (CLICK_SEND, insertion_status("gemini")),
+            "open_upload": (composer.OPEN_UPLOAD,),
+        }
+        for path in folder.glob("*.js"):
+            with self.subTest(path=path.name):
+                source = load_script(path.stem)
+                self.assertTrue(source.strip())
+                self.assertFalse(source.startswith("\ufeff"))
+                self.assertEqual(source, path.read_text(encoding="utf-8"))
+        for name, steps in scripts.items():
+            with self.subTest(script=name):
+                for step in steps:
+                    self.assertIn(load_script(name), step)
+
+    def test_provider_selectors_and_response_scripts_reach_cdp(self):
+        self.assertEqual(set(selectors.PROVIDERS), {"chatgpt", "gemini"})
+        self.assertEqual(selectors.PROVIDERS["chatgpt"]["primary"], "#prompt-textarea")
+        self.assertIn("assistant", selectors.PROVIDERS["chatgpt"]["responses"])
+        self.assertEqual(selectors.PROVIDERS["gemini"]["responses"], "model-response")
+        for provider, spec in selectors.PROVIDERS.items():
+            with self.subTest(provider=provider), patch("drivers.auto.page_targets", return_value=[]), \
+                    patch("drivers.auto.load_settings", return_value={**config.DEFAULT_SETTINGS, "provider": provider}), \
+                    patch("drivers.auto.evaluate_value") as evaluate, AutoDriver() as driver:
+                self.assertEqual(spec["hosts"], PROVIDER_PAGES[provider][1])
+                self.assertEqual(spec["editor"], composer.PROVIDER_EDITORS[provider])
+                for key in ("send", "stop", "responses", "upload"):
+                    self.assertTrue(spec[key])
+                driver._connection = Mock()
+                response = driver._response_script()
+                prepare = composer.locate_chatgpt if provider == "chatgpt" else composer.prepare_composer
+                driver._evaluate(prepare(response))
+                expression = evaluate.call_args.args[1]
+                self.assertIn(load_script("evaluate"), expression)
+                self.assertIn(json.dumps(spec), expression)
+                self.assertIn(load_script(f"{provider}_response"), expression)
+                self.assertIn(load_script("provider_status"), expression)
+                send = composer.CHATGPT_SEND if provider == "chatgpt" else CLICK_SEND
+                steps = prepare(response) + send + composer.OPEN_UPLOAD + insertion_status(provider)
+                keys = set(re.findall(r"\bprovider\.(\w+)", steps))
+                # Shared code checks primary before using ChatGPT-only fields.
+                if provider == "gemini":
+                    keys -= {"primary", "editable", "ignoreContext", "contextBanner"}
+                self.assertFalse(keys - spec.keys())
 
 
 class ProtocolTests(unittest.TestCase):
@@ -85,6 +151,19 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(content=content), self.assertRaisesRegex(state.StateError, "non-empty"):
                 state.parse_state_update(content)
         self.assertEqual(state.parse_state_update("## [RULES]\nold\n## [TRACE]\nactual"), {"TRACE": "actual"})
+
+    def test_legacy_headings_do_not_overwrite_project_state(self):
+        with self.assertRaises(state.StateError):
+            state.parse_state_update("## 1. Tổng quan dự án\nOld goal")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / ".graft" / "GRAFT.md"
+            path.parent.mkdir()
+            legacy = "## 1. Tổng quan dự án\nSaved goal\n## Giao thức phản hồi\n"
+            path.write_text(legacy, encoding="utf-8")
+            with self.assertRaises(state.StateError):
+                state.start_task(root, "task")
+            self.assertEqual(path.read_text(encoding="utf-8"), legacy)
 
     def test_patch_aliases_and_canonical_hunks(self):
         def hunks(body):
@@ -751,7 +830,7 @@ class Project(unittest.TestCase):
         server = self.server("xanh lá")
         config.set_setting("local_supervisor_model", "local-test")
         self.exchange([ASK, DONE])
-        with patch.object(sys, "argv", ["graft.py", "--afk", "run", "design"]), \
+        with patch.object(sys, "platform", "win32"), patch.object(sys, "argv", ["graft.py", "--afk", "run", "design"]), \
                 patch.object(graft, "__file__", str(self.folder / "graft.py")), redirect_stdout(io.StringIO()):
             self.assertEqual(graft.main(), 0)
         self.assertEqual(len(server.requests), 1)
