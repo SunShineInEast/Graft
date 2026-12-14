@@ -19,7 +19,8 @@
 ### Sửa, kiểm chứng và bàn giao
 
 - `@@@WRITE: relative/path.py@@@` ghi toàn bộ tệp đến `@@@END@@@`.
-- `@@@PATCH: relative/path.py@@@` nhận một hoặc nhiều cặp `@@@SEARCH@@@` và `@@@REPLACE@@@` trước `@@@END@@@`. Mỗi khối tìm kiếm phải khớp đúng một lần. Có thể để khối thay thế trống.
+- `@@@PATCH: relative/path.py@@@` nhận một hoặc nhiều khối gồm `<<<SEARCH`, nội dung cần tìm, `===`, nội dung thay thế và `>>>`, mỗi dấu phân cách trên một dòng. Kết thúc toàn bộ PATCH bằng `@@@END@@@`. Mỗi khối tìm kiếm phải khớp đúng một lần. Có thể để khối thay thế trống.
+- Khi tạo tệp `.py`, nên viết docstring đầu tệp dài 2–3 dòng tóm tắt trách nhiệm và API chính. Cập nhật tên hàm và phạm vi dòng trong `## [CONTRACTS]` và `## [ANCHOR]` để lượt sau dùng `SLICE` đúng vùng cần sửa.
 - `@@@RUN@@@` đến `@@@END@@@` chạy một lệnh ngắn, tự kết thúc, tại gốc dự án. Người dùng dùng `/deny` để từ chối, `/accept` để duyệt một lần hoặc `/always` để lưu nguyên văn lệnh vào allowlist. Báo cáo lượt cho biết lệnh có được chạy hay không. Dùng `TAIL` hoặc `SLICE` đọc `.graft/logs/last_run.log` nếu cần xem output; khi kiểm chứng thất bại, sửa theo kết quả ở lượt sau.
 - `@@@UPDATE_GRAFT@@@` đến `@@@END@@@` kết thúc phần thao tác của lượt có ghi tệp. Sau đó có thể dùng `SAY` rồi `DONE`, hoặc `ASK` nếu cần người dùng trả lời. Dùng các tiêu đề `## [SPEC]`, `## [CONTRACTS]`, `## [PITFALLS]`, `## [PLAN]`, `## [TRACE]` và `## [ANCHOR]` cho những mục cần sửa. Giữ thông tin còn đúng. GRAFT quản lý danh sách tệp và khóa mục `[RULES]`.
 - `@@@DONE@@@` đứng cuối, sau khi các bước trong `[PLAN]` đều là `[x]` và kiểm chứng hoàn tất. Dùng `[->]` cho bước đang làm và `[ ]` cho bước chưa làm.

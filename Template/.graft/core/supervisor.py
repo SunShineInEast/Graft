@@ -52,7 +52,7 @@ class Supervisor:
     def repair(self, response, error):
         return self._complete(
             "Return only the complete GRAFT response. Fix protocol delimiters only. Preserve every action, "
-            "path, payload and command exactly. PATCH uses @@@SEARCH@@@ then @@@REPLACE@@@ then @@@END@@@. "
+            "path, payload and command exactly. PATCH uses <<<SEARCH then === then >>> then @@@END@@@. "
             "If WRITE/PATCH lacks a final update, add @@@UPDATE_GRAFT@@@ with ## [TRACE] and a short note "
             "then @@@END@@@ before optional SAY, ASK or DONE. Each tag occupies its own line.",
             {"parse_error": str(error), "response": response}, 8192)

@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -17,10 +18,12 @@ sys.path.insert(0, str(SANDBOX / ".graft"))
 import graft
 from core import config, session, state
 from core.attachments import resolve_references
+from core.inspector import inspect_project
 from core.parser import ParseError, parse_response
+from core.repo_map import build_repo_map
 from core.repl import Repl
 from core.shell import ShellCommands
-from core.work import ConsoleBroker
+from core.work import ChatHistory, ConsoleBroker
 from drivers.auto import AutoDriver, ContextWindowFull
 from drivers.cdp import AutoTurnError, CDPConnectionError, CDPTimeoutError, ChatResponseTimeout, PromptSubmissionError
 from drivers.provider_ui import READ_UI, RETRY_UI
@@ -34,6 +37,22 @@ UPDATE = "@@@UPDATE_GRAFT@@@\n## [TRACE]\n- saved note\n@@@END@@@"
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_patch_aliases_and_canonical_hunks(self):
+        def hunks(body):
+            text = f"@@@PATCH: mod.py@@@\n{body}\n@@@END@@@\n{UPDATE}"
+            return parse_response(text, enforce_workflow=True)[0]["hunks"]
+
+        standard = "<<<SEARCH\n    old\n===\n    new\n>>>"
+        tagged = "@@@SEARCH@@@\n    old\n@@@REPLACE@@@\n    new"
+        expected = [{"search": "    old", "replacement": "    new"}]
+        self.assertEqual(hunks(standard), expected)
+        self.assertEqual(hunks(tagged), expected)
+        self.assertEqual(hunks(tagged + "\n" + standard), expected * 2)
+        self.assertEqual(hunks(tagged + "\n>>>"), expected)
+        for broken in ("<<<SEARCH\nold\n===\nnew", "@@@SEARCH@@@\nold", "<<<SEARCH\n===\nnew\n>>>"):
+            with self.subTest(broken=broken), self.assertRaises(ParseError):
+                hunks(broken)
+
     def test_chunk_boundaries_and_lossless_unicode(self):
         for text in ("", "a" * 3000, "b" * 3001, "😀" * 2999 + "\r\nend",
                      "nội dung\n" * 2400, "a\n" + "c" * 8000):
@@ -326,15 +345,134 @@ class Project(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             resolve_references(self.root, "@missing.txt,")
 
-    def test_chat_limit_defaults_to_eight_and_can_change(self):
-        self.assertEqual(config.get_setting("chat_turn_limit"), 8)
-        self.exchange(["@@@TREE@@@"] * 8 + [DONE])
+    def test_repo_map_docs_methods_and_exclusions(self):
+        code = ('"""First line\nSecond line\nHidden third line\n"""\n'
+                'class Model:\n    async def save(self):\n        pass\n'
+                'def run():\n    def nested(): pass\n    return nested')
+        (self.root / "mod.py").write_text(code, encoding="utf-8")
+        for folder in (".graft", ".git", "__pycache__", "env/venv", ".venv"):
+            path = self.root / folder / "private.py"
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text("def secret(): pass", encoding="utf-8")
+        config.set_setting("protected_paths", ["credentials.py"])
+        (self.root / "credentials.py").write_text("def secret(): pass", encoding="utf-8")
+        (self.root / "broken.py").write_text("def invalid(", encoding="utf-8")
+        index = build_repo_map(self.root)
+        for part in ("[REPO_MAP]", "mod.py (10 lines)", "First line", "Second line", "class Model L5-L7",
+                     "async def Model.save L6-L7", "def run L8-L10", "broken.py (1 lines)"):
+            self.assertIn(part, index)
+        for part in ("nested", "Hidden third", "private.py", "credentials.py", "secret"):
+            self.assertNotIn(part, index)
+
+    def test_repo_map_line_budget_and_recency(self):
+        for number in range(45):
+            path = self.root / f"mod{number:02}.py"
+            path.write_text("def run(): pass\n", encoding="utf-8")
+            os.utime(path, (1700000000 + number,) * 2)
+        index = build_repo_map(self.root)
+        self.assertLessEqual(len(index.splitlines()), 80)
+        self.assertIn("mod44.py", index.splitlines()[1])
+        self.assertNotIn("mod00.py", index)
+
+    def test_tree_line_counts_and_read_limit(self):
+        (self.root / "executor.py").write_text("x\n" * 247 + "end", encoding="utf-8")
+        (self.root / "small.py").write_text("x\n" * 200, encoding="utf-8")
+        tree = inspect_project(self.root, dict(type="TREE", path=".", depth=2))["content"]
+        self.assertIn("executor.py (248 lines - use SLICE)", tree)
+        self.assertIn("small.py (200 lines)", tree)
+        error = inspect_project(self.root, dict(type="READ", path="executor.py"))
+        self.assertEqual(error["error"], "File exceeds 200 lines (248 lines). Use SLICE: executor.py:1-200")
+        self.assertTrue(inspect_project(self.root, dict(type="READ", path="small.py"))["ok"])
+
+    def test_chat_limit_defaults_to_ten_and_can_change(self):
+        self.assertEqual(config.get_setting("chat_turn_limit"), 10)
+        self.exchange(["@@@TREE@@@"] * 10 + [DONE])
         self.assertEqual(session.run_session(self.root, "long", None, commands=self.shell), 0)
         self.driver.page_command.assert_called_once()
-        self.assertIn("Turn limit (8)", self.logs())
+        self.assertIn("Turn limit (10)", self.logs())
+        prompts = [c.args[0] for c in self.driver.send_prompt.call_args_list]
+        self.assertIn("[REPO_MAP]", prompts[0])
+        self.assertNotIn("[REPO_MAP]", prompts[1])
+        self.assertIn("## [SHIFT_HANDOFF]", prompts[10])
+        self.assertIn("## [REPO_MAP]", prompts[10])
         with redirect_stdout(io.StringIO()):
             self.shell.dispatch("/config set chat_turn_limit 12")
         self.assertEqual(config.get_setting("chat_turn_limit"), 12)
+
+    def test_handoff_includes_files_run_errors_and_active_plan(self):
+        config.set_setting("chat_turn_limit", 2)
+        self.shell.assume_yes = True
+        write = WRITE.replace("note.txt", "new.py").replace("hello", "def fresh(): pass")
+        plan = "@@@UPDATE_GRAFT@@@\n## [PLAN]\n- [x] start\n- [ ] later\n- [->] fix current\n@@@END@@@"
+        run = "@@@RUN@@@\ncheck\n@@@END@@@"
+        self.exchange([write + "\n" + plan, run, "@@@SAY@@@\nok\n@@@END@@@"])
+        with patch.object(session, "_run_logged", return_value={"exit_code": 5, "stderr": "failed check\n"}):
+            self.assertEqual(session.run_session(self.root, "build", None, commands=self.shell), 0)
+        prompt = self.driver.send_prompt.call_args.args[0]
+        handoff, index = prompt.split("## [SHIFT_HANDOFF]")[1].split("## [REPO_MAP]")
+        self.assertLessEqual(len(handoff.strip().splitlines()) + 1, 25)
+        for part in ("WRITE OK: new.py", "exit 5", "failed check", "Next [PLAN]: fix current", "SLICE"):
+            self.assertIn(part, handoff)
+        self.assertIn("def fresh L1-L1", index)
+
+    def test_manual_newchat_refreshes_map_mid_task(self):
+        self.exchange([])
+
+        def responses():
+            (self.root / "extra.py").write_text("def added(): pass", encoding="utf-8")
+            with patch("core.shell.AutoDriver") as factory:
+                factory.return_value.__enter__.return_value = self.driver
+                self.shell.dispatch("/newchat")
+            yield "@@@READ: extra.py@@@"
+            yield "@@@READ: extra.py@@@"
+            yield DONE
+        self.driver.receive_response.side_effect = responses()
+        self.assertEqual(session.run_session(self.root, "manual", None, commands=self.shell), 0)
+        prompt = self.driver.send_prompt.call_args_list[1].args[0]
+        self.assertIn("def added L1-L1", prompt)
+        self.assertNotIn("[SHIFT_HANDOFF]", prompt)
+        self.assertNotIn("[READ_WATCHDOG]", self.driver.send_prompt.call_args.args[0])
+
+    def test_handoff_budget_and_provider_isolation(self):
+        state.update_project_state(self.root, "## [PLAN]\n- [x] completed\n- [ ] next step")
+        history = self.shell.turns.history("chatgpt")
+        history.record([dict(type="WRITE", path=f"module_{i}_{'a' * 120}.py", ok=True) for i in range(50)])
+        history.record([dict(type="PATCH", path="failed.py", ok=False, error="missing hunk"),
+                        dict(type="RUN", command="test", exit_code=0, ok=True, stdout="line\n" * 200)])
+        for _ in range(3):
+            history.record([dict(type="TREE", ok=True)])
+        handoff = history.handoff(self.root)
+        self.assertLessEqual(len(handoff.splitlines()), 25)
+        for expected in ("module_49_", "missing hunk", "exit 0", "next step", "[READ_WATCHDOG]"):
+            self.assertIn(expected, handoff)
+        self.assertNotIn("PATCH OK: failed.py", handoff)
+        self.assertEqual(self.shell.turns.history("gemini").reminder(), "")
+        self.shell.turns.reset_chat("chatgpt")
+        self.assertFalse(self.shell.turns.history("chatgpt").changed)
+
+    def test_second_read_warns_on_next_turn_only(self):
+        (self.root / "m.py").write_text("a\n", encoding="utf-8")
+        self.exchange(["@@@READ: m.py@@@", "@@@READ: m.py@@@", WRITE + "\n" + UPDATE, DONE])
+        self.assertEqual(session.run_session(self.root, "fix", None, commands=self.shell), 0)
+        prompts = [c.args[0] for c in self.driver.send_prompt.call_args_list]
+        self.assertEqual(["[READ_WATCHDOG]" in p for p in prompts], [False, False, True, False])
+
+    def test_read_streak_and_repeated_slice(self):
+        (self.root / "m.py").write_text("a\nb\n", encoding="utf-8")
+        self.exchange(["@@@TREE@@@", "@@@READ: m.py@@@", "@@@SLICE: m.py:1-1@@@", DONE])
+        self.assertEqual(session.run_session(self.root, "inspect", None, commands=self.shell), 0)
+        prompts = [c.args[0] for c in self.driver.send_prompt.call_args_list]
+        self.assertFalse(any("[READ_WATCHDOG]" in p for p in prompts[:3]))
+        self.assertIn("[READ_WATCHDOG]", prompts[3])
+        history = ChatHistory()
+        read = dict(type="SLICE", path="m.py", start=1, end=2, ok=True)
+        history.record([read])
+        history.record([dict(read, path="./M.py")])
+        self.assertEqual(history.consecutive_read_turns, 2)
+        self.assertIn("PATCH/WRITE", history.reminder())
+        history.record([dict(type="PATCH", path="m.py", ok=True)])
+        self.assertEqual(history.reminder(), "")
+        self.assertEqual(history.consecutive_read_turns, 0)
 
     def test_context_full_rebuilds_current_turn_after_navigation(self):
         self.exchange(["@@@TREE@@@", DONE])
@@ -350,6 +488,8 @@ class Project(unittest.TestCase):
         before, after = [call.args[0] for call in self.driver.send_prompt.call_args_list[-2:]]
         self.assertNotIn("added during rotation", before)
         self.assertIn("added during rotation", after)
+        self.assertIn("## [SHIFT_HANDOFF]", after)
+        self.assertIn("## [REPO_MAP]", after)
         self.assertIn(self.document().strip(), after)
         self.assertIn('"type": "TREE"', after)
         self.assertIn("[CHAT] Context window full -> rotated to new chat", self.logs())
@@ -622,6 +762,39 @@ class Project(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in driver._evaluate.call_args_list], [RETRY_UI] * 2)
                 self.assertIn("retry 1/2 in 1s", self.logs())
                 self.assertIn("retry 2/2 in 2s", self.logs())
+
+    def test_slow_success_does_not_dump_poll_snapshot(self):
+        driver = self.ui_driver("chatgpt", [])
+        driver._project_dir = self.root
+        busy = dict(count=0, busy=True, text="")
+        reply = dict(count=1, assistantIndex=0, busy=False, text=DONE)
+        driver._read_response.side_effect = [busy] * 12 + [reply, reply]
+        self.assertIn(DONE, driver.receive_response())
+        self.assertGreater(driver._clock(), 5)
+        self.assertNotIn("poll snapshot", self.logs())
+        self.assertFalse((self.folder / "logs/chatgpt_poll_debug.json").exists())
+
+    def test_parse_exception_still_writes_diagnostics(self):
+        driver = self.ui_driver("chatgpt", [])
+        driver._project_dir = self.root
+        reply = dict(count=1, assistantIndex=0, busy=False, text="@@@ASK@@@\nmissing end")
+        driver._read_response.return_value = reply
+        driver._read_response.side_effect = None
+        driver.receive_response()
+        debug = json.loads((self.folder / "logs/chatgpt_poll_debug.json").read_text(encoding="utf-8"))
+        self.assertEqual(debug["reason"], "parse exception")
+
+    def test_timeout_still_writes_diagnostics(self):
+        driver = self.ui_driver("chatgpt", [])
+        driver._project_dir = self.root
+        driver.start_timeout = 7
+        driver._read_response.side_effect = None
+        driver._read_response.return_value = dict(count=0, busy=False, text="")
+        with self.assertRaises(ChatResponseTimeout):
+            driver.receive_response()
+        debug = json.loads((self.folder / "logs/chatgpt_poll_debug.json").read_text(encoding="utf-8"))
+        self.assertEqual(debug["reason"], "response timeout")
+        self.assertNotIn("poll snapshot", self.logs())
 
     def test_retry_limit(self):
         driver = self.ui_driver("gemini", ["network_error"] * 3)

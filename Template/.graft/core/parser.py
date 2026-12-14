@@ -99,21 +99,30 @@ def _arguments(kind, argument):
 
 
 def _parse_hunks(lines, index, prefix, suffix):
-    search_tag = f"{prefix}SEARCH{suffix}"
-    replace_tag = f"{prefix}REPLACE{suffix}"
+    starts = (f"{prefix}SEARCH{suffix}", "<<<SEARCH")
+    separators = (f"{prefix}REPLACE{suffix}", "===")
     end = f"{prefix}END{suffix}"
-    if index >= len(lines) or lines[index].strip() != search_tag:
-        raise ParseError(f"Line {index + 1}: expected {search_tag}")
     hunks = []
-    while True:
-        search, _, index = _body(lines, index + 1, prefix, replace_tag)
-        replacement, terminator, index = _body(lines, index, prefix, end, search_tag)
+    while index < len(lines) and lines[index].strip() in starts:
+        # Normalize only structural lines in a PATCH, leaving every payload line intact.
+        opening = lines[index].strip()
+        search, separator, index = _body(lines, index + 1, prefix, *separators, *starts, ">>>")
+        if separator not in separators:
+            raise ParseError("PATCH requires a replacement separator")
         if not search or not "\n".join(search):
             raise ParseError("PATCH requires a non-empty SEARCH block")
+        replacement, terminator, index = _body(lines, index, prefix, ">>>", end, *starts, *separators)
+        if terminator in separators:
+            raise ParseError("PATCH contains a second replacement separator")
+        if terminator != ">>>":
+            if opening == "<<<SEARCH" and separator == "===":
+                raise ParseError("PATCH is missing >>>")
+            # Tagged hunks end implicitly at the next SEARCH or the outer END.
+            index -= 1
         hunks.append({"search": "\n".join(search), "replacement": "\n".join(replacement)})
-        if terminator == end:
-            return hunks, index
-        index -= 1
+        if index < len(lines) and lines[index].strip() == end:
+            return hunks, index + 1
+    raise ParseError(f"Line {index + 1}: expected a PATCH search block or {end}")
 
 
 def _header_arguments(tag, prefix, kind, suffix):
@@ -218,7 +227,7 @@ def check_repair(original, repaired, actions):
 
         def payload(text):
             return [line for line in _response_lines(text)
-                    if not re.fullmatch(r"@{2,4}(?:SEARCH|REPLACE|END)@{2,4}", line.strip())]
+                    if not re.fullmatch(r"@{2,4}(?:SEARCH|REPLACE|END)@{2,4}|<<<SEARCH|===|>>>", line.strip())]
 
         if payload(original) != payload(repaired):
             raise ParseError("Repair changed PATCH content")

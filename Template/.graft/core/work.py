@@ -1,13 +1,96 @@
 """Cooperative background jobs and requests handled by the main prompt."""
 
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import PureWindowsPath
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
 from core.approval import APPROVAL_COMMANDS, APPROVAL_HINT
+from core.repo_map import build_repo_map
+from core.state import next_plan_item
 from core.terminal import Terminal
+
+
+def _brief(text, limit=240):
+    return " ".join(str(text).split())[:limit]
+
+
+@dataclass
+class ChatHistory:
+    """Keep only the metadata needed for the next prompt and the next chat."""
+
+    fresh: bool = True
+    changed: dict = field(default_factory=dict)
+    last_run: str = ""
+    last_error: str = ""
+    reads: set = field(default_factory=set)
+    consecutive_read_turns: int = 0
+    repeated: bool = False
+
+    def record(self, reports):
+        kinds = {r["type"] for r in reports} - {"SAY"}
+        if kinds and kinds <= {"TREE", "READ", "SLICE"}:
+            self.consecutive_read_turns += 1
+        else:
+            self.consecutive_read_turns = 0
+        self.repeated = False
+        for report in reports:
+            kind = report["type"]
+            path = report.get("path", "")
+            if kind == "RUN":
+                outcome = report.get("exit_code", "skipped")
+                self.last_run = f"exit {outcome}: {_brief(report['command'], 120)}"
+                output = report.get("stderr") or report.get("stdout")
+                if output:
+                    self.last_run += " | " + _brief(output[-240:])
+            if not report["ok"]:
+                if kind != "DONE":
+                    detail = (report.get("error") or report.get("stderr") or report.get("stdout")
+                              or f"exit {report.get('exit_code', 'unknown')}")
+                    self.last_error = _brief(f"{kind} {path}: {detail}")
+                continue
+            if kind in {"WRITE", "PATCH"}:
+                self.changed.pop(path, None)
+                self.changed[path] = kind
+            if kind in {"READ", "SLICE"}:
+                key = (PureWindowsPath(path), report.get("start"), report.get("end"))
+                self.repeated |= key in self.reads
+                self.reads.add(key)
+
+    def reminder(self):
+        if self.consecutive_read_turns >= 3 or self.repeated:
+            return "[READ_WATCHDOG] Avoid repeated reads. Proceed to PATCH/WRITE or RUN a focused test."
+        return ""
+
+    def handoff(self, project_root):
+        rows = ["## [SHIFT_HANDOFF]"]
+        # Reserve six lines for overflow, RUN, error, PLAN, SLICE and the read reminder.
+        for index, path in enumerate(reversed(self.changed)):
+            entry = f"{self.changed[path]} OK: {_brief(path)}"
+            if len(rows) > 1 and len(rows[-1]) + len(entry) < 180:
+                rows[-1] += ", " + entry
+            elif len(rows) < 19:
+                rows.append("- " + entry)
+            else:
+                rows.append(f"- {len(self.changed) - index} earlier changes omitted.")
+                break
+        if self.last_run:
+            rows.append("- Last RUN: " + self.last_run)
+        if self.last_error:
+            rows.append("- Last error: " + self.last_error)
+        rows.append("- Next [PLAN]: " + _brief(next_plan_item(project_root)))
+        rows.append("Do not reread the project. Only use SLICE on [REPO_MAP] ranges needed for an edit.")
+        if self.reminder():
+            rows.append(self.reminder())
+        return "\n".join(rows)
+
+    def prompt_context(self, project_root, turn, handoff):
+        parts = [handoff, self.reminder()]
+        if turn == 1 or self.fresh:
+            parts.append(build_repo_map(project_root))
+        return "\n\n".join(part for part in parts if part)
 
 
 @dataclass
@@ -16,6 +99,7 @@ class TurnCounters:
 
     task_turn: int = 0
     chat_turns: dict = field(default_factory=dict)
+    histories: dict = field(default_factory=lambda: defaultdict(ChatHistory))
     rotated_this_turn: bool = False
 
     def begin_turn(self, turn):
@@ -25,11 +109,15 @@ class TurnCounters:
     def count(self, provider):
         return self.chat_turns.get(provider, 0)
 
+    def history(self, provider):
+        return self.histories[provider]
+
     def sent(self, provider):
         self.chat_turns[provider] = self.count(provider) + 1
 
     def reset_chat(self, provider):
         self.chat_turns[provider] = 0
+        self.histories[provider] = ChatHistory()
 
 
 class TaskCancelled(Exception):

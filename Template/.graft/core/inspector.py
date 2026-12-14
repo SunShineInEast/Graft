@@ -10,9 +10,13 @@ from core.security import FileScope
 INSPECTIONS = {"TREE", "READ", "SLICE", "TAIL", "FIND"}
 _LINE_LIMIT = 200
 _FIND_LIMIT = 50
+_SOURCE_SUFFIXES = frozenset(
+    ".py .pyw .pyi .js .jsx .ts .tsx .mjs .cjs .html .css .scss .vue .svelte .sql .sh .ps1 .bat "
+    ".c .h .cc .cpp .hpp .cs .java .kt .go .rs .rb .php .swift .lua .dart .scala .r".split()
+)
 
 
-def project_entries(directory, depth=None, *, scope=None):
+def project_entries(directory, depth=None, *, scope=None, skip_envs=False):
     """Yield (path, relative depth, is_directory) in display order."""
     if depth == 0:
         return
@@ -22,11 +26,39 @@ def project_entries(directory, depth=None, *, scope=None):
         if not scope.visible(entry):
             continue
         if entry.is_dir():
+            if skip_envs and entry.name.casefold() in {"venv", ".venv"}:
+                continue
             yield entry, 1, True
-            for child, level, is_dir in project_entries(entry, None if depth is None else depth - 1, scope=scope):
+            for child, level, is_dir in project_entries(entry, None if depth is None else depth - 1,
+                                                       scope=scope, skip_envs=skip_envs):
                 yield child, level + 1, is_dir
         elif entry.is_file():
             yield entry, 1, False
+
+
+def text_line_count(path):
+    with path.open(encoding="utf-8") as source:
+        count = 0
+        last = ""
+        while chunk := source.read(65_536):
+            if "\x00" in chunk:
+                raise ValueError("Binary file")
+            count += chunk.count("\n")
+            last = chunk[-1]
+        return count + int(bool(last) and last != "\n")
+
+
+def _tree_label(path, is_dir):
+    if is_dir:
+        return path.name + "/"
+    if path.suffix.casefold() in _SOURCE_SUFFIXES:
+        try:
+            count = text_line_count(path)
+        except (OSError, ValueError):
+            return path.name
+        hint = " - use SLICE" if count > _LINE_LIMIT else ""
+        return f"{path.name} ({count} lines{hint})"
+    return path.name
 
 
 def _text_lines(path):
@@ -49,7 +81,9 @@ def _read(action, target):
         if action["type"] == "READ":
             rows = list(islice(lines, _LINE_LIMIT + 1))
             if len(rows) > _LINE_LIMIT:
-                raise ValueError("File exceeds 200 lines. Use SLICE or TAIL.")
+                count = len(rows) + sum(1 for _ in lines)
+                raise ValueError(f"File exceeds {_LINE_LIMIT} lines ({count} lines). "
+                                 f"Use SLICE: {action['path']}:1-{_LINE_LIMIT}")
         elif action["type"] == "SLICE":
             start, end = action["start"], action["end"]
             if not 1 <= start <= end or end - start + 1 > _LINE_LIMIT:
@@ -117,8 +151,8 @@ def inspect_project(project_root, action):
             if not target.is_dir() or action["depth"] < 0:
                 raise ValueError("TREE requires a directory and a non-negative depth")
             entries = [
-                f"{'  ' * (level - 1)}{path.name}{'/' if is_dir else ''}"
-                for path, level, is_dir in project_entries(target, action["depth"], scope=scope)
+                f"{'  ' * (level - 1)}{_tree_label(path, is_dir)}"
+                for path, level, is_dir in project_entries(target, action["depth"], scope=scope, skip_envs=True)
             ]
             result = {"content": "\n".join(entries), "entry_count": len(entries)}
         else:

@@ -263,7 +263,6 @@ _RESPONSE_STABLE_TIME = 2
 _CHATGPT_DOM_ERROR_LIMIT = 3
 _CHATGPT_DEBUG_PATH = ".graft/logs/chatgpt_debug.json"
 _CHATGPT_POLL_DEBUG_PATH = ".graft/logs/chatgpt_poll_debug.json"
-_CHATGPT_POLL_DEBUG_DELAY = 5.0
 
 
 class RetentionError(PromptSubmissionError):
@@ -505,7 +504,7 @@ class AutoDriver(BaseDriver):
         if metrics:
             poll.update(metrics)
             event += " " + " ".join(f"{key}={value}" for key, value in metrics.items())
-        snapshots = [(_CHATGPT_POLL_DEBUG_PATH, poll)] if event != "empty extraction" else []
+        snapshots = [(_CHATGPT_POLL_DEBUG_PATH, poll)]
         if event in {"empty extraction", "response timeout"}:
             snapshots.append((_CHATGPT_DEBUG_PATH, diagnostic))
         for relative_path, contents in snapshots:
@@ -888,8 +887,6 @@ class AutoDriver(BaseDriver):
         dom_errors = []
         last_reply = None
         logged_empty = False
-        refresh_error_snapshot = False
-        poll_snapshot_at = started + _CHATGPT_POLL_DEBUG_DELAY
         reason = "no_new_assistant"
         changed = started
         retries = 0
@@ -899,11 +896,8 @@ class AutoDriver(BaseDriver):
             poll_deadline = min(deadline, start_deadline) if chatgpt and not reply_started else deadline
             if now >= poll_deadline:
                 break
-            take_snapshot = chatgpt and now >= poll_snapshot_at
-            if chatgpt and not take_snapshot:
-                poll_deadline = min(poll_deadline, poll_snapshot_at)
             try:
-                reply = self._read_response(deadline=poll_deadline, debug=take_snapshot or refresh_error_snapshot)
+                reply = self._read_response(deadline=poll_deadline)
             except CDPConnectionError as error:
                 if isinstance(error, AutoTurnError):
                     raise
@@ -924,9 +918,6 @@ class AutoDriver(BaseDriver):
                 fatal = len(dom_errors) > _CHATGPT_DOM_ERROR_LIMIT
                 self._write_chatgpt_debug(reason, last_reply, started=started, event="poll exception",
                                           error=error, fresh=fatal)
-                refresh_error_snapshot = True
-                if take_snapshot:
-                    poll_snapshot_at = float("inf")
                 if fatal:
                     raise AutoTurnError(f"ChatGPT response DOM check failed {len(dom_errors)} times in a row",
                                         diagnostics=dom_errors) from error
@@ -975,12 +966,6 @@ class AutoDriver(BaseDriver):
                     reason = "empty_extract"
                 else:
                     reason = "awaiting_idle_confirmation" if complete else "parse_rejected"
-                if take_snapshot:
-                    self._write_chatgpt_debug(reason, reply, started=started, event="poll snapshot", fresh=False)
-                    poll_snapshot_at = float("inf")
-                elif refresh_error_snapshot:
-                    self._write_chatgpt_debug("cdp_error", reply, started=started, event="poll recovered", fresh=False)
-                refresh_error_snapshot = False
                 if interruption in {"continue", "comparison"} and (new_reply or interruption == "comparison"):
                     marker = (interruption, reply["count"], reply["text"])
                     try:
@@ -1023,8 +1008,6 @@ class AutoDriver(BaseDriver):
                     report(f"Response received in {now - started:.1f}s")
                     return reply["text"]
             next_deadline = min(deadline, start_deadline) if chatgpt and not reply_started else deadline
-            if chatgpt:
-                next_deadline = min(next_deadline, poll_snapshot_at)
             time.sleep(max(0, min(_RESPONSE_INTERVAL, next_deadline - self._clock())))
         if chatgpt:
             self._write_chatgpt_debug(reason, last_reply, started=started, event="response timeout")

@@ -203,7 +203,6 @@ def _select_driver(project_dir, mock_response, commands, connections, control=No
 
 def _exchange(driver, build_prompt, project_dir, mock_response, commands, connections, *, control=None, images=(),
               nudge=False):
-    prompt = _PROTOCOL_NUDGE if nudge else build_prompt()
     recovery = None
     while True:
         try:
@@ -211,12 +210,17 @@ def _exchange(driver, build_prompt, project_dir, mock_response, commands, connec
                 control.checkpoint()
             if isinstance(driver, SemiDriver):
                 with driver.clipboard_access():
+                    history = commands.turns.history(driver.settings[1])
+                    prompt = _PROTOCOL_NUDGE if nudge else build_prompt(history)
                     driver.attach_images(() if nudge else images)
                     driver.send_prompt(prompt)
-                    return driver, driver.receive_response()
+                    history.fresh = False
+                    return driver, driver.receive_response(), history
             with held(commands.auto_input, control):
                 limit = commands.settings()["chat_turn_limit"]
+                handoff = ""
                 if recovery or (not nudge and limit and commands.turns.count(driver.provider) >= limit):
+                    handoff = commands.turns.history(driver.provider).handoff(project_dir)
                     if not recovery:
                         commands.log.write(f"[CHAT] Turn limit ({limit}) reached -> rotating to new chat")
                     commands.turns.rotated_this_turn = True
@@ -226,14 +230,16 @@ def _exchange(driver, build_prompt, project_dir, mock_response, commands, connec
                         raise AutoTurnError(f"Could not start a new {driver.provider} chat: {error}") from error
                     if recovery:
                         commands.log.write(f"[CHAT] {recovery} -> rotated to new chat")
-                        prompt = build_prompt()
-                        if nudge:
-                            prompt += "\n\n" + _PROTOCOL_NUDGE
+                history = commands.turns.history(driver.provider)
+                prompt = _PROTOCOL_NUDGE if nudge and not recovery else build_prompt(history, handoff)
+                if nudge and recovery:
+                    prompt += "\n\n" + _PROTOCOL_NUDGE
                 driver.attach_images(images if not nudge or recovery else ())
                 driver.send_prompt(prompt)
+                history.fresh = False
                 if not nudge or recovery:
                     commands.turns.sent(driver.provider)
-            return driver, driver.receive_response()
+            return driver, driver.receive_response(), history
         except DriverSettingsChanged:
             driver = _select_driver(project_dir, mock_response, commands, connections, control)
         except AutoTurnError as error:
@@ -291,8 +297,11 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             active_settings = driver_settings()
         guidance = control.next_guidance() if control is not None else ""
 
-        def build_prompt():
+        def build_prompt(history, handoff=""):
             prompt = turn_prompt(project_dir, request, previous, turn)
+            context = history.prompt_context(project_dir, turn, handoff)
+            if context:
+                prompt += "\n\n" + context
             if guidance:
                 prompt += f"\n\n## Updated user instructions\n\n{guidance}"
             return prompt
@@ -303,14 +312,14 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
         started = time.monotonic()
         initial_prose = None
         try:
-            driver, response = _exchange(driver, build_prompt, project_dir, mock_response, commands, connections,
-                                         control=control, images=turn_images)
+            driver, response, history = _exchange(driver, build_prompt, project_dir, mock_response, commands,
+                                                  connections, control=control, images=turn_images)
             if not nudged and _chatgpt_prose(driver, response):
                 initial_prose = response
                 nudged = True
                 commands.log.write("[CHATGPT] Requesting GRAFT tags (once)")
-                driver, response = _exchange(driver, build_prompt, project_dir, mock_response, commands,
-                                             connections, control=control, images=turn_images, nudge=True)
+                driver, response, history = _exchange(driver, build_prompt, project_dir, mock_response, commands,
+                                                      connections, control=control, images=turn_images, nudge=True)
         except UserQuit:
             commands.log.write(f"Turn {turn} ended (cancelled)")
             commands.notify("GRAFT run stopped by user.")
@@ -366,7 +375,11 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
                 commands.bugs.resolved("VERIFY", prior_bugs)
             elif explicit_done and any(report["type"] == "DONE" for report in reports):
                 commands.bugs.resolved("DONE", prior_bugs)
+        # /newchat can replace the active history while the old turn is still executing.
+        history.record(reports)
         mode, provider, _ = driver_settings()
+        if isinstance(driver, AutoDriver):
+            provider = driver.provider
         record = {
             "turn": turn, "mode": mode, "provider": provider, "driver": driver.name,
             "request": request, "response": response, "results": reports,

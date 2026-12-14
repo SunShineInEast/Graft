@@ -6,7 +6,7 @@ from html import escape
 from pathlib import Path
 
 from core.config import load_settings
-from core.inspector import project_entries
+from core.inspector import project_entries, text_line_count
 from core.project_files import resolve_project_path, write_text_atomic
 from core.rules_spec import RULES
 
@@ -126,26 +126,18 @@ def _save(document):
 
 def _line_count(path):
     try:
-        with path.open(encoding="utf-8") as source:
-            count = 0
-            last = ""
-            while chunk := source.read(65_536):
-                if "\x00" in chunk:
-                    return "nhị phân"
-                count += chunk.count("\n")
-                last = chunk[-1]
-            if last and last != "\n":
-                count += 1
-            return f"{count} dòng"
+        return f"{text_line_count(path)} dòng"
     except UnicodeDecodeError:
         return "không phải văn bản UTF-8"
+    except ValueError:
+        return "nhị phân"
     except OSError:
         return "không đọc được"
 
 
 def _inventory(root):
     rows = []
-    for path, depth, is_dir in project_entries(root):
+    for path, depth, is_dir in project_entries(root, skip_envs=True):
         name = path.name.replace("\r", "\\r").replace("\n", "\\n")
         suffix = "/" if is_dir else f" ({_line_count(path)})"
         rows.append("  " * depth + name + suffix)
@@ -208,6 +200,17 @@ def record_clarification(project_root, question, answer, *, automated=False):
     for key in _CLARIFICATION_SECTIONS:
         sections[key] = sections[key].rstrip() + "\n" + entry
     _save(document)
+
+
+def next_plan_item(project_root):
+    plan = _load(project_root)[3]["PLAN"]
+    for status in ("->", " "):
+        match = re.search(rf"(?m)^[ \t]*(?:[-*+]|\d+[.)])?[ \t]*\[{status}\][ \t]*(.+)$", plan)
+        if match:
+            return match[1].strip()
+    if plan != _DEFAULTS["PLAN"] and not re.search(r"\[[xX]\]", plan):
+        return next((line.strip() for line in plan.splitlines() if line.strip()), "Follow [ANCHOR].")
+    return "Follow [ANCHOR] and the current user request."
 
 
 def has_open_plan(project_root):
