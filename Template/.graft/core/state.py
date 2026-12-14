@@ -2,6 +2,7 @@
 
 import json
 import re
+from html import escape
 from pathlib import Path
 
 from core.config import load_settings
@@ -37,6 +38,8 @@ _FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
 _INVENTORY_START = "<!-- GRAFT:FILES -->"
 _INVENTORY_END = "<!-- /GRAFT:FILES -->"
 _INVENTORY = re.compile(rf"\n*{_INVENTORY_START}.*?{_INVENTORY_END}", re.DOTALL)
+_CLARIFICATION = "- User Clarification: "
+_CLARIFICATION_SECTIONS = ("SPEC", "TRACE")
 
 
 class StateError(ValueError):
@@ -152,14 +155,14 @@ def _inventory(root):
 
 def _spec(body, verify_command):
     fields = {"Goal": "Chưa ghi nhận mục tiêu dự án.", "Tech Stack": "Chưa ghi nhận công nghệ."}
-    managed = re.compile(r"(?m)^- (?:Host OS|Response Limit|Verify Command):[^\n]*(?:\n|$)")
+    managed = re.compile(r"(?m)^- (?:Host OS|Response Limit|Response Target|Verify Command):[^\n]*(?:\n|$)")
     body = managed.sub("", body).strip()
     missing = [f"- {key}: {value}" for key, value in fields.items() if not re.search(rf"(?m)^- {key}:", body)]
     return "\n".join([
         *missing, body,
         f"- Verify Command: {json.dumps(verify_command, ensure_ascii=False) if verify_command else 'Chưa cấu hình.'}",
         "- Host OS: Windows",
-        "- Response Limit: <= 200 lines/turn",
+        "- Response Target: <= 200 lines/turn (recommended)",
     ]).strip()
 
 
@@ -177,6 +180,18 @@ def start_task(project_root, request):
     document = _load(project_root)
     target = json.dumps(request, ensure_ascii=False)
     document[3]["ANCHOR"] = f"- Active Target: {target}\n- Next Action: Đối chiếu kế hoạch và đọc tệp liên quan."
+    _save(document)
+
+
+def record_clarification(project_root, question, answer):
+    """Persist the user's answer before starting another turn."""
+    document = _load(project_root)
+    sections = document[3]
+    question = escape(" ".join(question.splitlines()).strip(), quote=False)
+    answer = escape(" ".join(answer.splitlines()).strip(), quote=False)
+    entry = f'{_CLARIFICATION}Hỏi: {question} | Đáp: {answer or "(trống)"}'
+    for key in _CLARIFICATION_SECTIONS:
+        sections[key] = sections[key].rstrip() + "\n" + entry
     _save(document)
 
 
@@ -213,5 +228,11 @@ def update_project_state(project_root, state_block):
             updates["PITFALLS"] += "\n\n" + "\n".join(missing)
     if "CONTRACTS" in updates and (inventory := _INVENTORY.search(sections["CONTRACTS"])):
         updates["CONTRACTS"] += "\n\n" + inventory[0].lstrip("\n")
+    for key in _CLARIFICATION_SECTIONS:
+        if key in updates:
+            # Preserve the locally recorded answers when the AI replaces these sections.
+            notes = [line for line in updates[key].splitlines() if not line.startswith(_CLARIFICATION)]
+            clarifications = [line for line in sections[key].splitlines() if line.startswith(_CLARIFICATION)]
+            updates[key] = "\n".join(notes + clarifications).strip()
     sections.update(updates)
     _save(document)

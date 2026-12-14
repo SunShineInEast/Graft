@@ -155,57 +155,102 @@ CHATGPT_FOCUSED = _EDITOR + """
     return Boolean(editor && (document.activeElement === editor || editor.contains(document.activeElement)));
 """
 
-CHATGPT_PASTE_STATUS = _EDITOR + """
+_CHATGPT_DRAFT = """
+    const draft = editor?.value ?? editor?.innerText ?? editor?.textContent ?? '';
+    const normalizeDraft = text => text.replace(/\\s+/g, ' ').trim();
+"""
+
+CHATGPT_PASTE_STATUS = _EDITOR + _CHATGPT_DRAFT + """
     if (!editor) return 'unavailable';
-    const normalize = text => text.replace(/\\s+/g, ' ').trim();
-    const current = normalize(editor.value ?? editor.innerText ?? content(editor));
-    if (current === normalize(prompt)) return 'verified';
+    const current = normalizeDraft(draft);
+    if (current === normalizeDraft(prompt)) return 'verified';
     return current ? 'changed' : 'empty';
 """
 
-_CHATGPT_BUTTON = """
-    const form = editor?.closest('form');
-    const buttons = [form?.querySelector(provider.send), document.querySelector(provider.send),
-        form?.querySelector('button[type="submit"]')].filter(Boolean);
-    const button = buttons.find(item => visible(item) && !item.disabled &&
-        item.getAttribute('aria-disabled') !== 'true');
-    const draft = editor?.value ?? editor?.innerText ?? editor?.textContent ?? '';
+_CHATGPT_BUTTONS = """
+    function composerScope() {
+        const container = editor?.closest('form') ??
+            editor?.closest('[data-testid="composer"], [data-type="unified-composer"]');
+        if (container) return container;
+        const selector = provider.send.join(', ');
+        let nearest;
+        for (let parent = editor?.parentElement; parent && !parent.matches('main, [role="main"], body');
+             parent = parent.parentElement) {
+            if (parent.querySelector(selector)) return parent;
+            if (!nearest && parent.querySelector('button')) nearest = parent;
+        }
+        return nearest ?? editor?.parentElement;
+    }
+    const scope = composerScope();
+    const buttons = Array.from(scope?.querySelectorAll('button') ?? []);
+    const disabled = button => button.disabled || button.getAttribute('aria-disabled') === 'true';
+    const exclude = '[data-testid="composer-speech-button"], [data-testid="composer-plus-btn"], ' +
+        '[aria-label*="Voice" i], [aria-label*="Dictate" i], [aria-label*="Add" i], ' +
+        '[aria-label*="Attach" i], [aria-haspopup="menu"]';
+    const usable = button => visible(button) && !disabled(button) && !button.matches(exclude);
+    const named = provider.send.flatMap(selector => Array.from(scope?.querySelectorAll(selector) ?? []));
+    const namedButton = named.find(usable);
+    function findSendButton() {
+        // A visible named button may still be loading; do not mistake another control for Send.
+        if (namedButton || named.some(visible) || !scope) return namedButton;
+        const bounds = scope.getBoundingClientRect();
+        const center = (bounds.left + bounds.right) / 2;
+        return buttons.filter(button => {
+            if (!usable(button)) return false;
+            const rect = button.getBoundingClientRect();
+            return (rect.left + rect.right) / 2 >= center;
+        }).pop();
+    }
 """
 
-CHATGPT_SEND_POSITION = _EDITOR + _CHATGPT_BUTTON + """
-    if (busy || !editor || !content(editor).trim()) return {state: 'no-draft'};
-    if (!buttons.length) return {state: 'missing', draft};
+_CHATGPT_SUBMISSION = """
+    const users = document.querySelectorAll('[data-message-author-role="user"]');
+    const assistants = document.querySelectorAll('[data-message-author-role="assistant"]');
+    function hasNewMessage(messages, count, id) {
+        const lastId = messages[messages.length - 1]?.getAttribute('data-message-id');
+        return messages.length > count || Boolean(lastId && lastId !== id);
+    }
+    const started = busy || hasNewMessage(assistants, prompt.count, prompt.assistantId);
+    const submitted = started || (prompt.allowEmpty !== false && editor && !content(editor).trim()) ||
+        hasNewMessage(users, prompt.userCount, prompt.userId);
+"""
+
+CHATGPT_POST_SEND = _EDITOR + _CHATGPT_SUBMISSION + """
+    return {ready: Boolean(submitted), started};
+"""
+
+CHATGPT_SEND = _EDITOR + _CHATGPT_DRAFT + _CHATGPT_SUBMISSION + _CHATGPT_BUTTONS + """
+    if (submitted) return {state: 'submitted', started};
+    if (!editor || !draft.trim()) return {state: 'unavailable'};
+    if (prompt.mode && normalizeDraft(draft) !== normalizeDraft(prompt.draft)) return {state: 'draft-changed'};
+    const button = findSendButton();
+    function focusInput() {
+        editor.focus();
+        const focused = document.activeElement === editor || editor.contains(document.activeElement);
+        return {state: focused ? 'focused' : 'unavailable'};
+    }
+    if (prompt.mode && (prompt.mode === 'enter' || !button)) return focusInput();
     if (!button) return {state: 'unavailable'};
+    if (prompt.mode === 'dom') {
+        button.click();
+        return {state: 'clicked'};
+    }
     button.scrollIntoView({block: 'nearest', inline: 'nearest'});
     const bounds = button.getBoundingClientRect();
     const left = Math.max(bounds.left, 0), right = Math.min(bounds.right, innerWidth);
     const top = Math.max(bounds.top, 0), bottom = Math.min(bounds.bottom, innerHeight);
-    if (right <= left || bottom <= top) return {state: 'unavailable'};
-    return {state: 'ready', x: (left + right) / 2, y: (top + bottom) / 2, draft};
+    if (right <= left || bottom <= top) return prompt.mode ? focusInput() : {state: 'unavailable'};
+    return {state: 'ready', x: (left + right) / 2, y: (top + bottom) / 2};
 """
 
-_CHATGPT_SUBMISSION = """
-    const userCount = document.querySelectorAll('[data-message-author-role="user"]').length;
-    const assistantCount = document.querySelectorAll('[data-message-author-role="assistant"]').length;
-    const submitted = busy || (editor && !content(editor).trim()) ||
-        userCount > prompt.userCount;
+CHATGPT_BUTTON_DIAGNOSTICS = _EDITOR + _CHATGPT_BUTTONS + """
+    return buttons.map(button => ({id: button.id, testId: button.getAttribute('data-testid'),
+        label: button.getAttribute('aria-label'), title: button.getAttribute('title'),
+        visible: Boolean(visible(button)), disabled: disabled(button)}));
 """
 
-CHATGPT_POST_SEND = _EDITOR + _CHATGPT_SUBMISSION + """
-    return {ready: Boolean(submitted), started: busy || assistantCount > prompt.count};
-"""
-
-CHATGPT_RETRY_SEND = _EDITOR + _CHATGPT_SUBMISSION + _CHATGPT_BUTTON + """
-    if (submitted) return {state: 'submitted', started: busy || assistantCount > prompt.count};
-    if (!editor || !content(editor).trim() || draft !== prompt.draft || !button) return {state: 'unavailable'};
-    button.click();
-    return {state: 'clicked'};
-"""
-
-UPLOAD_READY_TO_SEND = _EDITOR + """
-    const button = document.querySelector(provider.send);
-    return {ready: Boolean(!busy && visible(button) && !button.disabled &&
-                          button.getAttribute('aria-disabled') !== 'true'), reason: 'image upload still pending'};
+UPLOAD_READY_TO_SEND = _EDITOR + _CHATGPT_BUTTONS + """
+    return {ready: Boolean(!busy && namedButton), reason: 'image upload still pending'};
 """
 
 OPEN_UPLOAD = """

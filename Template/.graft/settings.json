@@ -10,5 +10,6 @@
   "allowed_commands": [],
   "open_log_window": true,
   "protected_paths": [".env", "*.pem", "*.key"],
-  "response_timeout": 180
+  "response_timeout": 180,
+  "start_timeout": 45
 }

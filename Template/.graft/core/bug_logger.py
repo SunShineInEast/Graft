@@ -58,8 +58,11 @@ class BugLog:
             history.extend(f"[{stamp}] [{event}] {line}" for line in lines)
             write_text_atomic(self._path(), "\n".join(history) + "\n")
 
-    def failure(self, kind, error):
-        self._append(kind, _summary(error, 3) or ["No diagnostic text available"])
+    def failure(self, kind, error, *, details=()):
+        lines = _summary(error, 3) or ["No diagnostic text available"]
+        for detail in details:
+            lines.extend(_summary(detail))
+        self._append(kind, lines)
 
     def command(self, kind, command, result):
         if result["exit_code"] == 0:

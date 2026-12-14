@@ -43,9 +43,9 @@ def answer_btw(commands, question, control):
                     driver.page_command("Runtime.evaluate", expression="window.name = document.title = 'GRAFT-BTW'", returnByValue=True)
                     driver.attach_images(images)
                     driver.send_prompt(prompt)
-                response = driver.receive_response()
+                response = driver.receive_response(prefer_code=False)
         except AutoTurnError as error:
-            commands.bugs.failure("CDP", error)
+            commands.bugs.failure("CDP", error, details=error.diagnostics)
             raise
         except (BrowserError, CDPConnectionError) as error:
             commands.bugs.failure("CDP", error)
@@ -56,7 +56,6 @@ def answer_btw(commands, question, control):
         response = _clipboard_answer(commands, prompt, images, control)
 
     commands.log.write("[GRAFT-BTW] Answer delivered")
-    commands.log.dump(response)
     commands.notify(f"[GRAFT-BTW]\n{response}")
 
 

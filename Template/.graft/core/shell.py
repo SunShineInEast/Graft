@@ -23,7 +23,8 @@ _HELP = """Commands (a leading / is required)
   /allowlist | /allowlist remove <number> | /allowlist clear
   /buglog, /debug (/fix-bug)
   Attach a file with @path or @"path with spaces"; use /clip for a clipboard image.
-  Approvals: n/d (deny), y (once), a (always). /reply reads a pending clipboard response.
+  RUN approvals: /accept (/y), /deny (/n) (alias /d), /always (/a).
+  /reply reads a pending clipboard response.
   /mode <semi|auto>, /semi, /auto
   /provider <gemini|chatgpt>, /gemini, /chatgpt
   /config list | /config get <key> | /config set <key> <value>

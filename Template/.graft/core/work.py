@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
+from core.approval import APPROVAL_COMMANDS, APPROVAL_HINT
 from core.terminal import Terminal
 
 
@@ -108,19 +109,25 @@ class ConsoleBroker:
 
     def answer(self, line):
         choice = line.strip().lower()
-        reply = line.startswith("/") and choice == "/reply"
-        if line.startswith("/") and not reply:
-            return False
         with self._lock:
             pending = [entry for entry in self._pending if not entry.control.cancelled.is_set()]
-            item = next((entry for entry in pending if entry.kind != "clipboard"), None)
-            if item is None:
-                if (choice and not reply) or not pending:
+            approval = next((entry for entry in pending if entry.kind == "approval"), None)
+            if line.startswith("/"):
+                if approval is not None and choice in APPROVAL_COMMANDS:
+                    item = approval
+                elif choice == "/reply":
+                    item = next((entry for entry in pending if entry.kind == "clipboard"), None)
+                else:
                     return False
-                item = pending[0]
-            if item.kind == "approval" and choice not in {"deny", "n", "d", "accept", "y", "always", "a", ""}:
-                self.terminal.notify("Reply n/d to deny, y to accept once, a to always allow, or /cancel.")
+            elif approval is not None:
+                self.terminal.notify(APPROVAL_HINT)
                 return True
+            else:
+                item = next((entry for entry in pending if entry.kind == "ask"), None)
+                if item is None and not choice:
+                    item = next((entry for entry in pending if entry.kind == "clipboard"), None)
+            if item is None:
+                return False
             if item.kind == "ask" and not line.strip():
                 self.terminal.notify("Enter a response to the question, or /cancel.")
                 return True

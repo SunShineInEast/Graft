@@ -26,6 +26,10 @@ class CDPTimeoutError(CDPConnectionError):
 class AutoTurnError(CDPConnectionError):
     """An automatic turn that must end without resubmitting through the clipboard."""
 
+    def __init__(self, message, *, diagnostics=()):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
 
 class PromptSubmissionError(AutoTurnError):
     """Prompt submission failed or was ambiguous and must not be replayed automatically."""
@@ -151,14 +155,22 @@ class CDPConnection:
     def __exit__(self, *exc):
         self.close()
 
-    def click(self, x, y):
-        for event in ("mousePressed", "mouseReleased"):
-            self.call("Input.dispatchMouseEvent", type=event, x=x, y=y, button="left", clickCount=1)
+    def click(self, x, y, *, timeout=CDP_COMMAND_TIMEOUT):
+        self._dispatch_input("Input.dispatchMouseEvent", ("mousePressed", "mouseReleased"), timeout=timeout,
+                             x=x, y=y, button="left", clickCount=1)
 
-    def key(self, name, code, virtual_code, *, modifiers=0):
-        for event in ("rawKeyDown", "keyUp"):
-            self.call("Input.dispatchKeyEvent", type=event, key=name, code=code, modifiers=modifiers,
-                      windowsVirtualKeyCode=virtual_code, nativeVirtualKeyCode=virtual_code)
+    def key(self, name, code, virtual_code, *, modifiers=0, timeout=CDP_COMMAND_TIMEOUT):
+        self._dispatch_input("Input.dispatchKeyEvent", ("rawKeyDown", "keyUp"), timeout=timeout,
+                             key=name, code=code, modifiers=modifiers,
+                             windowsVirtualKeyCode=virtual_code, nativeVirtualKeyCode=virtual_code)
+
+    def _dispatch_input(self, method, events, *, timeout, **params):
+        deadline = time.monotonic() + timeout
+        for event in events:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CDPTimeoutError(f"{method}: input timed out")
+            self.call(method, response_timeout=remaining, type=event, **params)
 
     def set_file_inputs(self, files):
         root = self.call("DOM.getDocument", depth=0)["root"]["nodeId"]

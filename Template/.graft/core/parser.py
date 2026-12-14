@@ -7,7 +7,7 @@ import shlex
 _KINDS = "TREE|READ|SLICE|TAIL|FIND|WRITE|PATCH|RUN|STATE|UPDATE_GRAFT|SAY|ASK|DONE"
 _START = re.compile(rf"(@@@|<<<)({_KINDS}|SEARCH|REPLACE|END)\b")
 _FENCE = re.compile(r"(\x60{3,4})(?:[ \t]*[\w+.-]+)?[ \t]*")
-_MAX_RESPONSE_LINES = 200
+_MAX_RESPONSE_LINES = 600
 
 
 class ParseError(ValueError):
@@ -20,7 +20,7 @@ def _response_lines(response):
     if normalized.endswith("\n"):
         lines.pop()
     if len(lines) > _MAX_RESPONSE_LINES:
-        raise ParseError(f"Response has {len(lines)} lines. Split it into turns of at most 200 lines.")
+        raise ParseError(f"Response has {len(lines)} lines and exceeds the safety limit of {_MAX_RESPONSE_LINES} lines.")
     while lines and not lines[-1].strip():
         lines.pop()
     first = next((index for index, line in enumerate(lines) if line.strip()), 0)
@@ -146,7 +146,7 @@ def parse_response(response, *, enforce_workflow=False):
             if not content.strip():
                 raise ParseError(f"{kind} requires a non-empty body")
             if kind == "RUN":
-                action["command"] = content.strip()
+                action["command"] = content
             else:
                 action = {"type": "UPDATE_GRAFT" if kind == "STATE" else kind, "content": content}
         actions.append(action)

@@ -20,6 +20,7 @@ DEFAULT_SETTINGS = {
     "open_log_window": True,
     "protected_paths": [".env", "*.pem", "*.key"],
     "response_timeout": 180,
+    "start_timeout": 45,
 }
 SETTINGS_PATH = Path(__file__).resolve().parents[1] / "settings.json"
 _LOCK = threading.RLock()
@@ -68,7 +69,8 @@ def load_settings():
                 raise ConfigError(f"Invalid type for {key} in settings.json")
         for key in ("allowed_commands", "protected_paths"):
             _validate_string_list(key, settings[key])
-        settings["response_timeout"] = _coerce("response_timeout", settings["response_timeout"])
+        for key in ("response_timeout", "start_timeout"):
+            settings[key] = _coerce(key, settings[key])
         if needs_save:
             _save(settings)
         return settings
@@ -115,11 +117,11 @@ def _coerce(key, value):
                 raise ConfigError(message) from error
         if type(value) is not int or not 1 <= value <= 65535:
             raise ConfigError(message)
-    if key == "response_timeout":
+    if key in {"response_timeout", "start_timeout"}:
         if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 10:
             value = int(value)
         if type(value) is not int or value <= 0:
-            raise ConfigError("response_timeout must be a positive integer in seconds")
+            raise ConfigError(f"{key} must be a positive integer in seconds")
     if key in {"allowed_commands", "protected_paths"}:
         if isinstance(value, str):
             try:

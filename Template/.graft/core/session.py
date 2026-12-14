@@ -15,7 +15,8 @@ from core.patcher import apply_file_action
 from core.run_logs import record_command, record_inspection
 from core.runner import run_command
 from core.shell import DriverSettingsChanged, ShellCommands, UserQuit, driver_settings
-from core.state import StateError, has_open_plan, parse_state_update, start_task, sync_project_tree, update_project_state
+from core.state import (StateError, has_open_plan, parse_state_update, record_clarification, start_task,
+                        sync_project_tree, update_project_state)
 from core.work import held
 from drivers.auto import AutoDriver, CDPConnectionError
 from drivers.browser import BrowserError
@@ -23,9 +24,18 @@ from drivers.cdp import AutoTurnError
 from drivers.semi import SemiDriver
 
 
+def _log_result(log, result, target=None):
+    if result["ok"]:
+        status = "OK"
+    elif "exit_code" in result:
+        status = f"Failed (exit {result['exit_code']})"
+    else:
+        status = result.get("error") or "Failed"
+    log(f"[{result['type']}] {status}" + (f" ({target!r})" if target else ""))
+
+
 def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=None):
     log = commands.log.write if commands is not None else lambda message: None
-    dump = commands.log.dump if commands is not None else lambda message: None
     notify = commands.notify if commands is not None else print
     try:
         actions = parse_response(response, enforce_workflow=True)
@@ -34,16 +44,16 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
                 parse_state_update(action["content"])
     except (ParseError, StateError) as error:
         BugLog(project_dir).failure("PARSE", error)
-        return [{"type": "PARSE", "ok": False, "error": str(error)}], False
+        result = {"type": "PARSE", "ok": False, "error": str(error)}
+        _log_result(log, result)
+        return [result], False
 
     reports = []
     for action in actions:
         if control is not None:
             control.checkpoint()
         kind = action["type"]
-        target = action.get("path") or action.get("command")
-        log(f"[{kind}]" + (f" {target!r}" if target else ""))
-        dump(json.dumps(action, ensure_ascii=False))
+        target = action.get("path")
         if kind == "DONE":
             return reports, True
         if kind == "RUN":
@@ -54,7 +64,7 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
             if approved:
                 if control is not None:
                     control.checkpoint()
-                result = _run_logged(project_dir, kind, command, control=control, log=dump if commands is not None else None)
+                result = _run_logged(project_dir, kind, command, control=control)
                 reports.append({**action, **result, "ok": result["exit_code"] == 0})
             else:
                 reports.append({**action, "ok": False, "skipped": True, "error": "RUN was declined"})
@@ -81,29 +91,29 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
                     answer = input("Answer > ")
                 except EOFError as error:
                     raise UserQuit from error
-            reports.append({**action, "answer": answer, "ok": True})
+            report = {**action, "answer": answer, "ok": True}
+            try:
+                record_clarification(project_dir, question, answer)
+            except (StateError, OSError, UnicodeError) as error:
+                report.update(ok=False, error=f"Could not save clarification: {error}")
+            reports.append(report)
         else:
             reports.append(apply_file_action(project_dir, action))
         result = reports[-1]
         if kind == "PATCH" and not result["ok"]:
             BugLog(project_dir).failure("PATCH", f"{target!r}: {result['error']}")
-        log(f"[{kind}] {'OK' if result['ok'] else 'Failed or declined'}"
-            + (f" (exit {result['exit_code']})" if "exit_code" in result else ""))
-        dump(json.dumps(result, ensure_ascii=False))
+        _log_result(log, result, target)
     return reports, False
 
 
-def _run_logged(project_dir, kind, command, *, control=None, log=None):
-    options = {"control": control} if control is not None else {}
-    if log is not None:
-        options["emit"] = lambda name, text: log(f"[{kind} {name}] {text}")
-    result = run_command(project_dir, command, **options)
+def _run_logged(project_dir, kind, command, *, control=None):
+    result = run_command(project_dir, command, control=control)
     BugLog(project_dir).command(kind, command, result)
     record_command(project_dir, kind, command, result)
     return result
 
 
-def _verify_changes(project_dir, reports, *, control=None, log=None, dump=None):
+def _verify_changes(project_dir, reports, *, control=None):
     if not any(report["ok"] and report["type"] in {"WRITE", "PATCH"} for report in reports):
         return None
     settings = load_settings()
@@ -112,11 +122,7 @@ def _verify_changes(project_dir, reports, *, control=None, log=None, dump=None):
         return None
     if control is not None:
         control.checkpoint()
-    if log is not None:
-        log(f"[VERIFY] {command!r}")
-    result = _run_logged(project_dir, "VERIFY", command, control=control, log=dump)
-    if log is not None:
-        log(f"[VERIFY] Exit {result['exit_code']}")
+    result = _run_logged(project_dir, "VERIFY", command, control=control)
     return {"type": "VERIFY", "command": command, **result, "ok": result["exit_code"] == 0}
 
 
@@ -172,7 +178,7 @@ def _exchange(driver, prompt, project_dir, mock_response, commands, connections,
         except DriverSettingsChanged:
             driver = _select_driver(project_dir, mock_response, commands, connections, control)
         except AutoTurnError as error:
-            commands.bugs.failure("CDP", error)
+            commands.bugs.failure("CDP", error, details=error.diagnostics)
             raise
         except CDPConnectionError as error:
             driver.close()
@@ -186,7 +192,7 @@ def run_session(project_dir, request, mock_response, max_turns, *, assume_yes=Fa
             connections.callback(commands.browser.close_managed_browser)
         prompt_request, images = resolve_references(project_dir, request)
         start_task(project_dir, request)
-        commands.log.write(f"Task started: {request}")
+        commands.log.write("Task started")
         driver = _select_driver(project_dir, mock_response, commands, connections, control)
         return _run_turns(project_dir, prompt_request, mock_response, max_turns, driver, commands, connections,
                           control=control, images=images)
@@ -214,27 +220,33 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
         guidance = control.next_guidance() if control is not None else ""
         if guidance:
             prompt += f"\n\n## Updated user instructions\n\n{guidance}"
-        commands.log.write(f"Turn {turn} started" + (f"\nSteer: {guidance}" if guidance else ""))
+        commands.log.write(f"Turn {turn} started")
         prior_bugs = commands.bugs.read()
+        started = time.monotonic()
         try:
             driver, response = _exchange(driver, prompt, project_dir, mock_response, commands, connections,
                                          control=control, images=images if turn == 1 else ())
         except UserQuit:
+            commands.log.write(f"Turn {turn} ended (cancelled)")
             commands.notify("GRAFT run stopped by user.")
             return 0
+        except AutoTurnError as error:
+            commands.log.write(f"Turn {turn} ended ({error})")
+            raise
 
-        commands.log.write(f"Turn {turn} response received")
-        commands.log.dump(response)
+        commands.log.write(f"Turn {turn} response received in {time.monotonic() - started:.1f}s")
         try:
             reports, done = _apply_actions(project_dir, response, commands.assume_yes, commands=commands, control=control)
         except UserQuit:
+            commands.log.write(f"Turn {turn} ended (cancelled)")
             commands.notify("GRAFT run stopped by user.")
             return 0
         explicit_done = done
         only_say = bool(reports) and all(report["type"] == "SAY" and report["ok"] for report in reports)
         done = done or only_say
-        verification = _verify_changes(project_dir, reports, control=control, log=commands.log.write, dump=commands.log.dump)
+        verification = _verify_changes(project_dir, reports, control=control)
         if verification is not None:
+            _log_result(commands.log.write, verification)
             reports.append(verification)
             failed_verification = None if verification["ok"] else verification
         waiting_for_read = any(report["type"] in INSPECTIONS for report in reports)
@@ -250,6 +262,8 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             reports.append({"type": "DONE", "ok": False, "error": "Finish and check all steps in [PLAN] before DONE"})
         elif done:
             reports.append({"type": "DONE", "ok": True})
+        if done:
+            _log_result(commands.log.write, reports[-1])
         if all(report["ok"] for report in reports):
             if verification is not None:
                 commands.bugs.resolved("VERIFY", prior_bugs)
@@ -266,8 +280,7 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             log.write("\n")
         previous = json.dumps(reports, ensure_ascii=False, indent=2)
         summary = f"Turn {turn} ({log_path.relative_to(project_dir)})\n{previous}"
-        commands.log.write(f"Turn {turn} recorded ({log_path.relative_to(project_dir)})")
-        commands.log.dump(previous)
+        commands.log.write(f"Turn {turn} ended ({log_path.name})")
         if control is None and not only_say:
             commands.notify(summary)
         if failed_verification is not None and verification is None:

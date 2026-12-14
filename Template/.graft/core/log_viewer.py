@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 _TIMESTAMPED = re.compile(r"^(\[\d{2}:\d{2}:\d{2}\] )(.*)$")
+_MAX_EVENT_LENGTH = 240
 
 
 def compact(lines):
@@ -39,15 +40,14 @@ class LiveLog:
         self.process = None
         self.lock = threading.Lock()
 
-    def write(self, message, *, detail=False):
+    def write(self, message):
+        line = next(iter(str(message).strip().splitlines()), "")
+        if len(line) > _MAX_EVENT_LENGTH:
+            line = line[:_MAX_EVENT_LENGTH - 1] + "…"
         with self.lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            prefix = f"[{time.strftime('%H:%M:%S')}] " + ("[DUMP] " if detail else "")
             with self.path.open("a", encoding="utf-8") as output:
-                output.writelines(prefix + line + "\n" for line in str(message).splitlines() or [""])
-
-    def dump(self, message):
-        self.write(message, detail=True)
+                output.write(f"[{time.strftime('%H:%M:%S')}] {line}\n")
 
     def _lines(self):
         try:
@@ -109,7 +109,7 @@ def follow(path):
         if rewritten:
             subprocess.run("cls", shell=True, check=False)
         if lines:
-            print("".join(lines), end="", flush=True)
+            print("".join(compact(lines)), end="", flush=True)
         time.sleep(0.2)
 
 

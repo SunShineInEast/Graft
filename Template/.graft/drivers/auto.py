@@ -5,10 +5,10 @@ import time
 
 from core.config import ConfigError, load_settings
 from drivers.base import BaseDriver
-from drivers.cdp import (CDP_EVALUATE_TIMEOUT, CDPConnection, CDPConnectionError, CDPTimeoutError,
+from drivers.cdp import (CDP_EVALUATE_TIMEOUT, AutoTurnError, CDPConnection, CDPConnectionError, CDPTimeoutError,
                          ChatResponseTimeout, PromptSubmissionError, browser_connection, close_provider_tabs, page_targets)
-from drivers.composer import (CHATGPT_FOCUSED, CHATGPT_PASTE_STATUS, CHATGPT_POST_SEND, CHATGPT_RETRY_SEND, CHATGPT_SEND_POSITION,
-                              CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD, PROVIDER_EDITORS,
+from drivers.composer import (CHATGPT_BUTTON_DIAGNOSTICS, CHATGPT_FOCUSED, CHATGPT_PASTE_STATUS, CHATGPT_POST_SEND,
+                              CHATGPT_SEND, CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD, PROVIDER_EDITORS,
                               UPLOAD_READY_TO_SEND, locate_chatgpt, prepare_composer)
 from drivers.provider_tabs import ordered_provider_tabs
 from drivers.targets import PROVIDER_PAGES, matches_provider
@@ -27,8 +27,9 @@ _PROVIDERS = {
         "hosts": PROVIDER_PAGES["chatgpt"][1],
         "primary": "#prompt-textarea",
         "editor": PROVIDER_EDITORS["chatgpt"],
-        "send": "button[data-testid='send-button']",
-        "stop": "button[data-testid='stop-button']",
+        "send": ("button#composer-submit-button", 'button[data-testid="send-button"]',
+                 'button[aria-label*="Send" i], button[aria-label*="Gửi" i]'),
+        "stop": 'button[data-testid="stop-button"], button[aria-label*="Stop" i]',
         "responses": "[data-message-author-role='assistant']",
     },
 }
@@ -58,8 +59,8 @@ _CHATGPT_INTERRUPTION = """
         const continueButton = buttons.find(button =>
             /continue generating|continue-generating|tiếp tục tạo/i.test(label(button)));
         if (continueButton) return {kind: 'continue', button: continueButton};
-        if (/which response do you prefer|bạn thích phản hồi nào/i.test(document.body?.innerText ?? '')) {
-            const choice = buttons.find(button => /prefer (this )?response|choose (this )?response|select (this )?response|response [ab12]|thích phản hồi này/i.test(label(button)));
+        const choice = buttons.find(button => /prefer (this )?response|choose (this )?response|select (this )?response|response [ab12]|thích phản hồi này/i.test(label(button)));
+        if (choice && /which response do you prefer|bạn thích phản hồi nào/i.test(document.body?.textContent ?? '')) {
             return {kind: 'comparison', button: choice};
         }
         return null;
@@ -77,32 +78,29 @@ _RESOLVE_CHATGPT_INTERRUPTION = _CHATGPT_INTERRUPTION + """
 _READ_CHATGPT_RESPONSE = _CHATGPT_INTERRUPTION + """
     const replies = document.querySelectorAll('[data-message-author-role="assistant"]');
     const last = replies[replies.length - 1];
-    const blocks = last ? [...last.querySelectorAll('pre code')] : [];
-    const visible = last?.innerText?.trimEnd() || '';
-    let code = '';
-    if (blocks.length === 1) {
-        const block = blocks[0];
-        const pre = block.closest('pre');
-        const rawCode = block.textContent ?? '';
-        function hasProse(node) {
-            if (node.nodeType === Node.TEXT_NODE) return Boolean(node.textContent.trim());
-            if (node.nodeType !== Node.ELEMENT_NODE || node === pre ||
-                node.matches('button, svg, [role="toolbar"], [aria-hidden="true"]')) return false;
-            return Array.from(node.childNodes).some(hasProse);
-        }
-        const graftBlock = /^(?:@@@|<<<)[A-Z_]+/.test(rawCode.trimStart());
-        if (graftBlock || !hasProse(last) || visible.trim() === (block.innerText ?? '').trim()) code = rawCode;
+    const users = document.querySelectorAll('[data-message-author-role="user"]');
+    const code = last ? Array.from(last.querySelectorAll('pre code'), block => block.textContent).join('\\n') : '';
+    function render(node) {
+        if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
+        if (node.nodeType !== Node.ELEMENT_NODE ||
+            node.matches('button, svg, [role="toolbar"], [aria-hidden="true"]')) return '';
+        if (node.matches('pre')) return '\\n' + (node.querySelector('code') ?? node).textContent + '\\n';
+        if (node.matches('br')) return '\\n';
+        const text = Array.from(node.childNodes, render).join('');
+        return node.matches('p, div, li') ? text + '\\n' : text;
     }
-    return {count: replies.length, userCount: document.querySelectorAll('[data-message-author-role="user"]').length,
-            text: visible || code, code, interruption: interruption()?.kind ?? '',
+    return {count: replies.length, userCount: users.length,
+            assistantId: last?.getAttribute('data-message-id') ?? '',
+            userId: users[users.length - 1]?.getAttribute('data-message-id') ?? '',
+            text: last ? render(last).trimEnd() : '', code, interruption: interruption()?.kind ?? '',
             busy: Boolean(document.querySelector(provider.stop))};
 """
 
 _READY_TIMEOUT = 5
 _SEND_TIMEOUT = 2
+_CHATGPT_SEND_TIMEOUT = 2.5
 _CHATGPT_POST_SEND_TIMEOUT = 3
 _CHATGPT_SETTLEMENT_INTERVAL = 0.5
-_CHATGPT_START_TIMEOUT = 15
 _COMPOSER_INTERVAL = 0.1
 _RESPONSE_INTERVAL = 0.6
 _RESPONSE_STABLE_TIME = 2
@@ -116,6 +114,7 @@ class AutoDriver(BaseDriver):
         self.port = settings["cdp_port"]
         self.provider = settings["provider"]
         self.response_timeout = settings["response_timeout"]
+        self.start_timeout = settings["start_timeout"]
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ConfigError("cdp_port must be an integer from 1 to 65535")
         if not isinstance(self.provider, str) or self.provider not in _PROVIDERS:
@@ -196,7 +195,10 @@ class AutoDriver(BaseDriver):
     def _evaluate(self, body, prompt=None, *, retry_timeout=False, deadline=None, **options):
         self._checkpoint()
         if self._connection is None:
-            self._connect()
+            if self._page_path is not None and deadline is not None:
+                self._open_page(self._page_path, deadline=deadline)
+            else:
+                self._connect()
         provider = json.dumps(_PROVIDERS[self.provider])
         script = f"""((provider, prompt) => {{
             if (location.protocol !== 'https:' || !provider.hosts.includes(location.hostname))
@@ -358,45 +360,77 @@ class AutoDriver(BaseDriver):
         self._paste_chatgpt(prompt, clear_draft=ready["draft"])
         if self._images_pending and not self._poll_composer(UPLOAD_READY_TO_SEND, 15, retry_timeout=True)["ready"]:
             raise CDPConnectionError("ChatGPT did not finish preparing the image attachment")
-        deadline = self._clock() + _SEND_TIMEOUT
-        while True:
-            button = self._evaluate(CHATGPT_SEND_POSITION, retry_timeout=True)
-            if button["state"] != "unavailable" or self._clock() >= deadline:
-                break
-            time.sleep(_COMPOSER_INTERVAL)
-        try:
-            self._chatgpt_sent_at = self._clock()
-            if button["state"] == "ready":
-                self._connection.click(button["x"], button["y"])
-            elif button["state"] == "missing" and self._evaluate(CHATGPT_FOCUSED, retry_timeout=True) is True:
-                self._connection.key("Enter", "Enter", 13)
-            else:
-                raise PromptSubmissionError("Could not send the ChatGPT prompt: the composer or send button is unavailable")
-            if self._verify_chatgpt_send():
-                return
-            outcome = self._evaluate(CHATGPT_RETRY_SEND, {**self._baseline, "draft": button["draft"]})
-            if outcome["state"] == "submitted":
-                self._chatgpt_started = outcome["started"]
-                return
-            if outcome["state"] == "clicked":
-                self._chatgpt_sent_at = self._clock()
+        button_mode = "mouse"
+        last_error = None
+        for _ in range(2):
+            try:
+                baseline = {**self._baseline, "allowEmpty": self._chatgpt_sent_at is not None}
+                button = self._wait_chatgpt_send(baseline)
+                if button["state"] == "submitted":
+                    self._chatgpt_started = button["started"]
+                    return
+                mode = button_mode if button["state"] == "ready" else "enter"
+                started = self._clock()
+                outcome = self._evaluate(CHATGPT_SEND, {**baseline, "mode": mode, "draft": prompt},
+                                         deadline=started + _CHATGPT_POST_SEND_TIMEOUT)
+                state = outcome["state"]
+                if state == "submitted":
+                    self._chatgpt_started = outcome["started"]
+                    return
+                if state in {"ready", "focused", "clicked"}:
+                    self._chatgpt_sent_at = started
+                if state == "ready":
+                    button_mode = "dom"
+                    self._connection.click(outcome["x"], outcome["y"], timeout=_CHATGPT_POST_SEND_TIMEOUT)
+                elif state == "focused":
+                    self._connection.key("Enter", "Enter", 13, modifiers=0, timeout=_CHATGPT_POST_SEND_TIMEOUT)
+                elif state != "clicked":
+                    continue
+            except CDPConnectionError as error:
+                last_error = error
+                self.close()
+            # Verify even when CDP failed to acknowledge a click or key press.
+            try:
                 if self._verify_chatgpt_send():
                     return
-        except PromptSubmissionError:
-            raise
+            except CDPConnectionError as error:
+                last_error = error
+                self.close()
+        diagnostics = self._chatgpt_button_diagnostics()
+        if last_error is not None:
+            diagnostics.append(f"CDP: {last_error}")
+        raise PromptSubmissionError("ChatGPT could not send the prompt after 2 attempts", diagnostics=diagnostics)
+
+    def _wait_chatgpt_send(self, baseline):
+        deadline = self._clock() + _CHATGPT_SEND_TIMEOUT
+        while self._clock() < deadline:
+            try:
+                button = self._evaluate(CHATGPT_SEND, baseline, retry_timeout=True, deadline=deadline)
+            except CDPTimeoutError:
+                self.close()
+                break
+            if button["state"] in {"ready", "submitted"}:
+                return button
+            time.sleep(max(0, min(_COMPOSER_INTERVAL, deadline - self._clock())))
+        return {"state": "unavailable"}
+
+    def _chatgpt_button_diagnostics(self):
+        try:
+            buttons = self._evaluate(CHATGPT_BUTTON_DIAGNOSTICS, deadline=self._clock() + _CHATGPT_POST_SEND_TIMEOUT)
         except CDPConnectionError as error:
-            raise PromptSubmissionError(f"ChatGPT submission could not be confirmed: {error}") from error
-        raise PromptSubmissionError(
-            "ChatGPT submission was not confirmed after checking the composer and retrying the send button when available"
-        )
+            return [f"Could not inspect ChatGPT composer buttons: {error}"]
+        return [f"ChatGPT composer buttons ({len(buttons)}):",
+                *(json.dumps(button, ensure_ascii=False) for button in buttons)]
 
     def _verify_chatgpt_send(self):
         deadline = self._clock() + _CHATGPT_POST_SEND_TIMEOUT
-        while (remaining := deadline - self._clock()) > 0:
+        baseline = {**self._baseline, "allowEmpty": self._chatgpt_sent_at is not None}
+        while self._clock() < deadline:
             try:
-                result = self._evaluate(CHATGPT_POST_SEND, self._baseline, response_timeout=remaining)
-            except CDPTimeoutError as error:
-                raise CDPConnectionError("ChatGPT submission could not be verified: the composer check timed out") from error
+                result = self._evaluate(CHATGPT_POST_SEND, baseline, retry_timeout=True, deadline=deadline)
+            except CDPTimeoutError:
+                self.close()
+                break
             if result["ready"]:
                 self._chatgpt_started = result["started"]
                 return True
@@ -431,12 +465,22 @@ class AutoDriver(BaseDriver):
             return
         raise CDPConnectionError(f"Could not send the {self.provider} prompt: {submitted.get('reason')}")
 
-    def receive_response(self):
+    def receive_response(self, *, prefer_code=True):
+        try:
+            return self._receive_response(prefer_code=prefer_code)
+        except AutoTurnError:
+            raise
+        except CDPConnectionError as error:
+            if self.provider == "chatgpt" and self._chatgpt_sent_at is not None:
+                raise AutoTurnError(f"Could not read the submitted ChatGPT turn: {error}") from error
+            raise
+
+    def _receive_response(self, *, prefer_code):
         started = self._clock()
         chatgpt = self.provider == "chatgpt"
         sent_at = self._chatgpt_sent_at if chatgpt and self._chatgpt_sent_at is not None else started
         deadline = sent_at + self.response_timeout
-        start_deadline = sent_at + _CHATGPT_START_TIMEOUT
+        start_deadline = sent_at + self.start_timeout
         reply_started = self._chatgpt_started
         previous = None
         handled = None
@@ -455,8 +499,12 @@ class AutoDriver(BaseDriver):
                 break
             now = self._clock()
             new_reply = reply["count"] > self._baseline["count"]
-            complete = not reply["busy"] and bool(reply["text"].strip())
             if chatgpt:
+                reply_id = reply.get("assistantId")
+                new_reply = new_reply or bool(reply_id and reply_id != self._baseline.get("assistantId"))
+                code = reply.get("code", "")
+                text = code if prefer_code and code.strip() else reply["text"]
+                complete = not reply["busy"] and bool(text.strip())
                 reply_started = reply_started or reply["busy"] or new_reply
                 interruption = reply.get("interruption")
                 if interruption in {"continue", "comparison"} and (new_reply or interruption == "comparison"):
@@ -467,12 +515,13 @@ class AutoDriver(BaseDriver):
                     previous = None
                 else:
                     handled = None
-                    snapshot = (reply["count"], reply["text"], reply.get("code")) if new_reply and complete else None
+                    snapshot = (reply["count"], reply_id, text) if new_reply and complete else None
                     if snapshot is not None and snapshot == previous:
                         report(f"Response received in {now - started:.1f}s")
-                        return reply.get("code") or reply["text"]
+                        return text
                     previous = snapshot
             else:
+                complete = not reply["busy"] and bool(reply["text"].strip())
                 snapshot = (reply["count"], reply["text"])
                 if snapshot != previous or reply["busy"]:
                     changed = now
@@ -484,7 +533,7 @@ class AutoDriver(BaseDriver):
             next_deadline = min(deadline, start_deadline) if chatgpt and not reply_started else deadline
             time.sleep(max(0, min(_RESPONSE_INTERVAL, next_deadline - self._clock())))
         if chatgpt and not reply_started and start_deadline <= deadline:
-            raise ChatResponseTimeout("ChatGPT did not start responding within 15 seconds after sending: no stop button or new assistant message")
+            raise ChatResponseTimeout(f"ChatGPT did not start responding within {self.start_timeout} seconds after sending")
         if chatgpt:
             raise ChatResponseTimeout(f"ChatGPT did not complete its response within {self.response_timeout} seconds")
         raise CDPConnectionError(f"Timed out waiting for a new {self.provider} reply")

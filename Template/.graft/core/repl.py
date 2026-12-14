@@ -81,10 +81,9 @@ class Repl:
             print("Pause requested." if verb == "pause" else "Task resumed.")
 
     def _direct_run(self, command, control):
-        self.commands.log.write(f"[DIRECT RUN] {command!r}")
-        result = run_command(self.commands.project_dir, command, control=control,
-                             emit=lambda name, text: self.commands.log.dump(f"[DIRECT RUN {name}] {text}"))
-        self.commands.log.write(f"[DIRECT RUN] exit {result['exit_code']}")
+        result = run_command(self.commands.project_dir, command, control=control)
+        status = "OK" if result["exit_code"] == 0 else f"Failed (exit {result['exit_code']})"
+        self.commands.log.write(f"[RUN] {status} (direct)")
         self.commands.bugs.command("RUN", command, result)
         for key in ("stdout", "stderr"):
             if result[key]:
