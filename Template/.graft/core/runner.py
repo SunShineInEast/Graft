@@ -13,11 +13,19 @@ from core.windows_job import WindowsJob
 _TIMEOUT = 30
 
 
+def _command_env():
+    """Exclude the project directory from implicit cmd.exe command lookup."""
+    if os.name == "nt":
+        return {**os.environ, "NoDefaultCurrentDirectoryInExePath": "1"}
+    return None
+
+
 def _run_monitored(command, project_dir, stdout, stderr, control, drain=None):
     deadline = time.monotonic() + _TIMEOUT
     job_context = WindowsJob() if os.name == "nt" else nullcontext()
     with job_context as job, subprocess.Popen(
-        command, cwd=Path(project_dir), shell=True, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+        command, cwd=Path(project_dir), shell=True, env=_command_env(),
+        stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
         creationflags=job.creation_flags if job is not None else 0,
     ) as child:
         completed = False
@@ -96,7 +104,7 @@ def run_command(project_dir, command, *, control=None, emit=None):
             try:
                 if control is None:
                     result = subprocess.run(
-                        command, cwd=Path(project_dir), shell=True, stdin=subprocess.DEVNULL,
+                        command, cwd=Path(project_dir), shell=True, env=_command_env(), stdin=subprocess.DEVNULL,
                         stdout=stdout_file, stderr=stderr_file, timeout=_TIMEOUT,
                         encoding="utf-8", errors="replace",
                     )

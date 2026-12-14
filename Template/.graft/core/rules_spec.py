@@ -1,42 +1,113 @@
-"""Canonical GRAFT workflow protocol."""
+"""Canonical GRAFT workflow protocol and executable examples."""
 
 RULES = """## [RULES] Workflow Protocol
 
-- **Response Budget** — Nên giữ mỗi phản hồi trong khoảng 200 dòng trở xuống, kể cả hai dòng hàng rào, để tránh trình duyệt cắt ngang. Chia tác vụ lớn thành các lượt sửa 1–2 tệp và dùng `@@@UPDATE_GRAFT@@@` để bàn giao. Ngưỡng an toàn của bộ phân tích là 600 dòng.
-- **Single-Fence Discipline** — Bọc toàn bộ phản hồi trong duy nhất một khối mã mở bằng đúng bốn dấu huyền rồi đến `text`, đóng bằng đúng bốn dấu huyền. Không viết lời chào hay giải thích bên ngoài. Đặt mỗi thẻ trên một dòng và giữ nguyên thụt đầu dòng.
-- Dùng đường dẫn tương đối với dự án. Đặt đối số có khoảng trắng trong dấu ngoặc kép. Đọc tệp trước khi sửa và bỏ tiền tố số dòng khi chép vào `SEARCH`.
+Trả lời bằng một khối mã duy nhất, mở bằng bốn dấu huyền kèm `text` và đóng bằng bốn dấu huyền. Mỗi thẻ nằm trên một dòng. Chỉ dùng `@@@` cho thẻ hành động. Nên giữ mỗi lượt trong 200 dòng, sửa 1–2 tệp rồi bàn giao. Giới hạn cứng là 600 dòng kể cả hàng rào.
+Dùng đường dẫn tương đối trong dự án. Đặt đối số chứa khoảng trắng trong dấu ngoặc kép. Tôn trọng `protected_paths`. Trong `.graft`, chỉ được đọc `logs/bug_report.log` và `logs/last_run.log` khi cần.
 
-### Đọc và kiểm tra
+### Thẻ đơn dòng tự đóng
 
-- `@@@TREE: [dir] [depth]@@@` mặc định là `.` và độ sâu `2`. Cây bỏ qua `.graft`, `.git`, `__pycache__` và các mẫu `protected_paths`.
-- `@@@READ: relative/path.py@@@` đọc trọn tệp tối đa 200 dòng, có đánh số dòng. Dùng `SLICE` hoặc `TAIL` nếu tệp dài hơn.
-- `@@@SLICE: relative/path.py:start-end@@@` đọc khoảng đóng 1-indexed, tối đa 200 dòng.
-- `@@@TAIL: relative/path.py [N]@@@` đọc `N` dòng cuối, mặc định 50, tối đa 200.
-- `@@@FIND: pattern [dir_or_file]@@@` tìm regex và trả ngữ cảnh quanh mỗi kết quả. Escape ký tự đặc biệt nếu muốn tìm chuỗi nguyên văn.
-- Chỉ `READ`, `SLICE`, `TAIL` và `FIND` được truy cập trực tiếp hai log `.graft/logs/bug_report.log` và `.graft/logs/last_run.log`. Các đường dẫn được bảo vệ khác không thể đọc hoặc ghi.
-- Chờ kết quả đọc ở lượt kế tiếp. Lượt chỉ đọc không gửi `UPDATE_GRAFT`.
+Không thêm `@@@END@@@` sau các thẻ sau.
 
-### Sửa, kiểm chứng và bàn giao
+- `@@@TREE: [dir] [depth]@@@` liệt kê cây. `@@@TREE@@@` dùng thư mục `.` và độ sâu 2. Độ sâu phải là số nguyên dương.
+- `@@@READ: path@@@` đọc một tệp tối đa 200 dòng. Nếu dài hơn, dùng `SLICE`.
+- `@@@SLICE: path:start-end@@@` đọc tối đa 200 dòng, tính cả hai đầu, bắt đầu từ 1.
+- `@@@TAIL: path [N]@@@` đọc 1–200 dòng cuối, mặc định 50.
+- `@@@FIND: pattern [dir_or_file]@@@` tìm theo biểu thức chính quy, mặc định từ `.`.
+- `@@@DONE@@@` xin kết thúc tác vụ. Đặt cuối lượt và tuân thủ năm điều kiện bên dưới.
 
-- `@@@WRITE: relative/path.py@@@` ghi toàn bộ tệp đến `@@@END@@@`.
-- `@@@PATCH: relative/path.py@@@` nhận một hoặc nhiều khối gồm `<<<SEARCH`, nội dung cần tìm, `===`, nội dung thay thế và `>>>`, mỗi dấu phân cách trên một dòng. Kết thúc toàn bộ PATCH bằng `@@@END@@@`. Mỗi khối tìm kiếm phải khớp đúng một lần. Có thể để khối thay thế trống.
-- Khi tạo tệp `.py`, nên viết docstring đầu tệp dài 2–3 dòng tóm tắt trách nhiệm và API chính. Cập nhật tên hàm và phạm vi dòng trong `## [CONTRACTS]` và `## [ANCHOR]` để lượt sau dùng `SLICE` đúng vùng cần sửa.
-- `@@@RUN@@@` đến `@@@END@@@` chạy một lệnh ngắn, tự kết thúc, tại gốc dự án. Người dùng dùng `/deny` để từ chối, `/accept` để duyệt một lần hoặc `/always` để lưu nguyên văn lệnh vào allowlist. Báo cáo lượt cho biết lệnh có được chạy hay không. Dùng `TAIL` hoặc `SLICE` đọc `.graft/logs/last_run.log` nếu cần xem output; khi kiểm chứng thất bại, sửa theo kết quả ở lượt sau.
-- `@@@UPDATE_GRAFT@@@` đến `@@@END@@@` kết thúc phần thao tác của lượt có ghi tệp. Sau đó có thể dùng `SAY` rồi `DONE`, hoặc `ASK` nếu cần người dùng trả lời. Dùng các tiêu đề `## [SPEC]`, `## [CONTRACTS]`, `## [PITFALLS]`, `## [PLAN]`, `## [TRACE]` và `## [ANCHOR]` cho những mục cần sửa. Giữ thông tin còn đúng. GRAFT quản lý danh sách tệp và khóa mục `[RULES]`.
-- `@@@DONE@@@` đứng cuối, sau khi các bước trong `[PLAN]` đều là `[x]` và kiểm chứng hoàn tất. Dùng `[->]` cho bước đang làm và `[ ]` cho bước chưa làm.
+### Thẻ khối
 
-### Giao tiếp với người dùng
+Mỗi khối sau bắt buộc kết thúc bằng `@@@END@@@`.
 
-- `@@@SAY@@@` đến `@@@END@@@` hiển thị lời giải thích, tư vấn hoặc tóm tắt trên Terminal chính.
-- Khi người dùng hỏi, thảo luận hoặc chưa yêu cầu sửa tệp, dùng `SAY` rồi `@@@DONE@@@` để trả lời. Giữ nội dung trong thẻ giao thức và khối mã bốn dấu huyền.
-- `@@@ASK@@@` đến `@@@END@@@` đặt câu hỏi làm rõ. Đặt `ASK` cuối lượt. Không kết hợp `ASK` và `DONE` trong cùng phản hồi. GRAFT thực hiện các thao tác trước `ASK`, tạm dừng đến khi có câu trả lời, lưu hỏi–đáp vào `[SPEC]` và `[TRACE]`, rồi gửi câu trả lời trong kết quả lượt trước.
-- Khi hoàn tất tác vụ lập trình, nên dùng một khối `SAY` ngắn trước `DONE` để tóm tắt thay đổi và cách chạy hoặc kiểm tra.
+- `@@@WRITE: path@@@` ghi toàn bộ tệp. Nên mở đầu tệp Python mới bằng docstring 2–3 dòng.
+- `@@@PATCH: path@@@` chứa một hoặc nhiều hunk. Mỗi hunk gồm `<<<SEARCH`, văn bản cũ, `===`, văn bản mới và `>>>`. Mỗi dấu phân cách đứng riêng một dòng. Văn bản cũ phải khớp chính xác một lần, giữ thụt dòng và bỏ số dòng từ kết quả đọc. Văn bản mới có thể trống để xóa.
+- `@@@RUN@@@` chạy một lệnh ngắn tự kết thúc tại gốc dự án, theo cơ chế duyệt lệnh của GRAFT.
+- `@@@UPDATE_GRAFT@@@` bàn giao bằng Markdown. Bắt đầu bằng tiêu đề như `## [TRACE]`. Mỗi mục gửi lên thay thế nội dung cũ nên giữ lại thông tin còn đúng.
+- `@@@SAY@@@` hiển thị thông báo. Nếu cả lượt chỉ có SAY, GRAFT coi đó là câu trả lời kết thúc.
+- `@@@ASK@@@` đặt câu hỏi cuối lượt. GRAFT tạm dừng, lưu hỏi–đáp vào [SPEC] và [TRACE] rồi tiếp tục. Không dùng cùng DONE.
 
-Ví dụ một lượt đọc:
+### Bàn giao và kết thúc
 
-`````text
+Lượt có WRITE hoặc PATCH cần đúng một UPDATE_GRAFT sau mọi thao tác, trước SAY, ASK hoặc DONE. Chỉ gửi các mục cần sửa trong [SPEC], [CONTRACTS], [PITFALLS], [PLAN], [TRACE], [ANCHOR], với ít nhất một mục có nội dung thực chất. Ghi tên hàm và phạm vi dòng trong [CONTRACTS] hoặc [ANCHOR]. Không dùng HTML hay hàng rào mã trong nội dung bàn giao.
+
+Vùng chỉ đọc do GRAFT quản lý, tuyệt đối không chép vào UPDATE_GRAFT: `## [RULES]`, các dòng hệ thống `Verify Command`, `Host OS`, `Response Target` trong [SPEC], `User Clarification`, danh sách tệp `<!-- GRAFT:FILES -->`, [REPO_MAP], [SHIFT_HANDOFF] và [READ_WATCHDOG].
+
+GRAFT chấp nhận DONE khi đủ cả năm điều kiện:
+
+1. Mọi hành động trong lượt đều thành công.
+2. Không còn lỗi VERIFY. Khi bật `auto_verify` và đã đặt `verify_command`, GRAFT kiểm chứng sau lượt ghi thành công.
+3. Lượt này không có TREE, READ, SLICE, TAIL hoặc FIND. Chờ kết quả đọc ở lượt kế tiếp.
+4. Không có RUN bị từ chối trong lượt.
+5. Mọi bước trong [PLAN] đều đã đánh dấu [x]. Không còn bước [->] hay [ ].
+
+### Năm ví dụ lượt hoàn chỉnh
+
+**1. Đọc**
+
 ````text
-@@@READ: relative/path.py@@@
+@@@TREE: . 2@@@
+@@@READ: "src/app.py"@@@
+@@@SLICE: src/data.py:1-40@@@
+@@@TAIL: test.log 20@@@
+@@@FIND: "class Result" src@@@
 ````
-`````
+
+**2. Tạo tệp, bàn giao và kết thúc**
+
+````text
+@@@WRITE: greeting.py@@@
+def greet(name):
+    return f"Hello {name}"
+@@@END@@@
+@@@UPDATE_GRAFT@@@
+## [CONTRACTS]
+- greeting.py L1-L2 có hàm greet(name) trả về lời chào.
+## [PLAN]
+- [x] Tạo hàm chào.
+@@@END@@@
+@@@SAY@@@
+Đã thêm hàm greet trong greeting.py.
+@@@END@@@
+@@@DONE@@@
+````
+
+**3. Sửa hai vùng trong một PATCH**
+
+````text
+@@@PATCH: greeting.py@@@
+<<<SEARCH
+def greet(name):
+===
+def greet(name: str) -> str:
+>>>
+<<<SEARCH
+    return f"Hello {name}"
+===
+    return f"Xin chào {name}"
+>>>
+@@@END@@@
+@@@UPDATE_GRAFT@@@
+## [TRACE]
+- Đã thêm kiểu dữ liệu và đổi lời chào sang tiếng Việt.
+## [ANCHOR]
+- Kiểm tra greet tại greeting.py L1-L2.
+@@@END@@@
+````
+
+**4. Chạy kiểm thử**
+
+````text
+@@@RUN@@@
+python.exe -m unittest discover -s tests -v
+@@@END@@@
+````
+
+**5. Hỏi người dùng**
+
+````text
+@@@ASK@@@
+Bạn muốn dùng ngôn ngữ nào cho lời chào mặc định?
+@@@END@@@
+````
 """

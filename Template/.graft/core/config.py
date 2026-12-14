@@ -18,7 +18,10 @@ DEFAULT_SETTINGS = {
     "browser_profile_dir": "",
     "allowed_commands": [],
     "open_log_window": True,
-    "protected_paths": [".env", "*.pem", "*.key"],
+    "protected_paths": [
+        ".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "*.sqlite", "*.db",
+        ".git-credentials", "id_rsa", ".npmrc",
+    ],
     "response_timeout": 180,
     "start_timeout": 45,
     "max_turns": 15,

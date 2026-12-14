@@ -6,6 +6,9 @@ import subprocess
 import time
 from itertools import islice
 from pathlib import Path
+from stat import S_ISREG
+
+from core.security import FileScope
 
 
 _REFERENCE = re.compile(r'(?<!\S)(?:/clip(?=\s|$)|@"([^"\r\n]+)"|@(?!@)([^\s"]+))')
@@ -34,6 +37,7 @@ def capture_clip(project_dir):
 
 def resolve_references(project_dir, request):
     images, notes = [], []
+    scope = FileScope(project_dir)
 
     def substitute(match):
         if match[0] == "/clip":
@@ -42,8 +46,8 @@ def resolve_references(project_dir, request):
         reference = match[1] or match[2].rstrip(",.;)")
         if not reference:
             return match[0]
-        path = (Path(project_dir) / Path(reference).expanduser()).resolve(strict=True)
-        if not path.is_file():
+        path = scope.resolve(reference, "READ")
+        if not S_ISREG(path.stat().st_mode):
             raise ValueError(f"Attachment is not a file: {reference}")
         if path.suffix.casefold() in _IMAGES:
             images.append(path)

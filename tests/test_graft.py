@@ -1,8 +1,9 @@
-"""Exercise the distributed copy. Every case has private settings, logs and state."""
+"""Exercise the template directly. Every project has private settings, logs and state."""
 
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -12,14 +13,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-SANDBOX = Path(__file__).resolve().parents[1] / "sandbox"
-sys.path.insert(0, str(SANDBOX / ".graft"))
+TEMPLATE = Path(__file__).resolve().parents[1] / "Template" / ".graft"
+sys.path.insert(0, str(TEMPLATE))
 
 import graft
-from core import config, session, state
+from core import config, rules_spec, runner, session, state
 from core.attachments import resolve_references
 from core.inspector import inspect_project
-from core.parser import ParseError, parse_response
+from core.parser import ParseError, contains_action_tag, parse_response
 from core.repo_map import build_repo_map
 from core.repl import Repl
 from core.shell import ShellCommands
@@ -37,6 +38,54 @@ UPDATE = "@@@UPDATE_GRAFT@@@\n## [TRACE]\n- saved note\n@@@END@@@"
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_rules_examples_are_complete_turns(self):
+        examples = re.findall(r"(?ms)^\x60{4}text\n.*?^\x60{4}$", rules_spec.RULES)
+        expected = [
+            ["TREE", "READ", "SLICE", "TAIL", "FIND"],
+            ["WRITE", "UPDATE_GRAFT", "SAY", "DONE"],
+            ["PATCH", "UPDATE_GRAFT"], ["RUN"], ["ASK"],
+        ]
+        self.assertEqual(len(examples), len(expected))
+        for example, kinds in zip(examples, expected):
+            with self.subTest(kinds=kinds):
+                actions = parse_response(example, enforce_workflow=True)
+                self.assertEqual([item["type"] for item in actions], kinds)
+                self.assertEqual(session._validated_actions(example), actions)
+                if kinds[0] == "PATCH":
+                    self.assertEqual(len(actions[0]["hunks"]), 2)
+
+    def test_distributed_rules_match_source_exactly(self):
+        document = (TEMPLATE / "GRAFT.md").read_text(encoding="utf-8")
+        prefix, marker, _ = document.partition("## [SPEC] Project Goal & Constraints")
+        self.assertTrue(marker)
+        self.assertEqual(prefix, "# GRAFT\n\n" + rules_spec.RULES + "\n")
+        self.assertEqual(config.load_settings()["protected_paths"], config.DEFAULT_SETTINGS["protected_paths"])
+
+    def test_old_action_delimiters_rejected(self):
+        legacy = "<<<WRITE: a.py>>>\nhello\n<<<END>>>"
+        self.assertFalse(contains_action_tag(legacy))
+        for text in (legacy, legacy + "\n" + DONE, "<<<TREE>>>", "<<<RUN>>>\ntest\n<<<END>>>"):
+            with self.subTest(text=text), self.assertRaises(ParseError):
+                parse_response(text, enforce_workflow=True)
+        with self.assertRaisesRegex(ParseError, "UPDATE_GRAFT"):
+            parse_response(WRITE, enforce_workflow=True)
+
+    def test_inspection_arguments_rejected_at_parse_time(self):
+        for tag in ("READ: a.py extra", 'READ: "a.py" extra', "TREE: . 0", "TREE: -1", "TREE: . -5",
+                    "TAIL: x 0", "TAIL: x -1", "TAIL: x 201", "TAIL: x\t999"):
+            with self.subTest(tag=tag), self.assertRaises(ParseError):
+                parse_response(f"@@@{tag}@@@")
+        actions = parse_response('@@@READ: "a b.py"@@@\n@@@TREE: . 1@@@\n@@@TAIL: "a b.py" 200@@@')
+        self.assertEqual(actions[0]["path"], "a b.py")
+        self.assertEqual(actions[1]["depth"], 1)
+        self.assertEqual(actions[2]["count"], 200)
+
+    def test_empty_handoff_rejected(self):
+        for content in ("## [RULES]\nprotocol only", "## [TRACE]\n  ", "## [RULES]\nold\n## [PLAN]\n "):
+            with self.subTest(content=content), self.assertRaisesRegex(state.StateError, "non-empty"):
+                state.parse_state_update(content)
+        self.assertEqual(state.parse_state_update("## [RULES]\nold\n## [TRACE]\nactual"), {"TRACE": "actual"})
+
     def test_patch_aliases_and_canonical_hunks(self):
         def hunks(body):
             text = f"@@@PATCH: mod.py@@@\n{body}\n@@@END@@@\n{UPDATE}"
@@ -89,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Project(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir=SANDBOX)
+        temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.folder = self.root / ".graft"
@@ -329,6 +378,61 @@ class Project(unittest.TestCase):
         request = "@@@ASK@@@, @@literal @@@DONE@@@ user@domain.com\nabc123@file @@@READ: a.txt@@@ (@not-a-file)"
         self.assertEqual(resolve_references(self.root, request), (request, []))
 
+    def test_protected_attachments_and_read_share_scope(self):
+        for name in (".env", ".env.local", "sub/.ENV.production", "a.pem", "b.KEY", "sub/c.PFX", "d.p12",
+                     "sub/test.sqlite", "sub/test.db", ".git-credentials", "sub/id_rsa", "sub/.npmrc"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("sample", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "protected"):
+                    resolve_references(self.root, "@" + name)
+                self.assertFalse(inspect_project(self.root, dict(type="READ", path=name))["ok"])
+        config.set_setting("protected_paths", ["private/*.png"])
+        (self.root / "private").mkdir()
+        (self.root / "private/image.png").touch()
+        with self.assertRaisesRegex(ValueError, "protected"):
+            resolve_references(self.root, '@"private/image.png"')
+        for path in ("../image.png", str(TEMPLATE / "GRAFT.md"), ".graft/settings.json"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                resolve_references(self.root, f'@"{path}"')
+
+    def test_heavy_directories_pruned_before_inventory(self):
+        for folder in ("node_modules", "nested/DIST", "build", ".next", "target", ".pytest_cache", ".mypy_cache"):
+            path = self.root / folder / "ignored.py"
+            path.parent.mkdir(parents=True)
+            path.write_text("def skipped(): pass", encoding="utf-8")
+        (self.root / "app.py").write_text("def main(): pass", encoding="utf-8")
+        tree = inspect_project(self.root, dict(type="TREE", path=".", depth=4))
+        self.assertTrue(tree["ok"])
+        for text in (tree["content"], build_repo_map(self.root), state.sync_project_tree(self.root)):
+            self.assertIn("app.py", text)
+            self.assertNotIn("ignored.py", text)
+            self.assertNotIn("node_modules", text)
+
+    def test_empty_handoff_prevents_write(self):
+        response = WRITE + "\n@@@UPDATE_GRAFT@@@\n## [RULES]\nignored\n@@@END@@@"
+        reports, done = session._apply_actions(self.root, response, False)
+        self.assertFalse(done)
+        self.assertEqual(reports[0]["type"], "PARSE")
+        self.assertFalse((self.root / "note.txt").exists())
+
+    def test_windows_command_environment(self):
+        with patch.object(runner.os, "name", "nt"):
+            self.assertEqual(runner._command_env()["NoDefaultCurrentDirectoryInExePath"], "1")
+        with patch.object(runner, "_command_env", return_value={"sample": "1"}), \
+                patch.object(runner.subprocess, "run", return_value=Mock(returncode=0)) as run:
+            self.assertEqual(runner.run_command(self.root, "test")["exit_code"], 0)
+            self.assertEqual(run.call_args.kwargs["env"], {"sample": "1"})
+
+    def test_say_with_explicit_done_still_checks_plan(self):
+        state.update_project_state(self.root, "## [PLAN]\n- [ ] pending")
+        self.exchange(["@@@SAY@@@\nready\n@@@END@@@\n" + DONE,
+                       "@@@UPDATE_GRAFT@@@\n## [PLAN]\n- [x] finished\n@@@END@@@\n" + DONE])
+        self.assertEqual(session.run_session(self.root, "finish", None, commands=self.shell), 0)
+        self.assertEqual(self.driver.send_prompt.call_count, 2)
+        self.assertIn("Finish and check all steps", self.driver.send_prompt.call_args.args[0])
+
     def test_references_keep_valid_paths_with_punctuation(self):
         (self.root / "note.txt").write_text("nội dung", encoding="utf-8")
         (self.root / "two words.txt").write_text("quoted", encoding="utf-8")
@@ -391,8 +495,8 @@ class Project(unittest.TestCase):
         self.driver.page_command.assert_called_once()
         self.assertIn("Turn limit (10)", self.logs())
         prompts = [c.args[0] for c in self.driver.send_prompt.call_args_list]
-        self.assertIn("[REPO_MAP]", prompts[0])
-        self.assertNotIn("[REPO_MAP]", prompts[1])
+        self.assertIn("## [REPO_MAP]", prompts[0])
+        self.assertNotIn("## [REPO_MAP]", prompts[1])
         self.assertIn("## [SHIFT_HANDOFF]", prompts[10])
         self.assertIn("## [REPO_MAP]", prompts[10])
         with redirect_stdout(io.StringIO()):
@@ -430,8 +534,8 @@ class Project(unittest.TestCase):
         self.assertEqual(session.run_session(self.root, "manual", None, commands=self.shell), 0)
         prompt = self.driver.send_prompt.call_args_list[1].args[0]
         self.assertIn("def added L1-L1", prompt)
-        self.assertNotIn("[SHIFT_HANDOFF]", prompt)
-        self.assertNotIn("[READ_WATCHDOG]", self.driver.send_prompt.call_args.args[0])
+        self.assertNotIn("## [SHIFT_HANDOFF]", prompt)
+        self.assertNotIn("\n[READ_WATCHDOG]", self.driver.send_prompt.call_args.args[0])
 
     def test_handoff_budget_and_provider_isolation(self):
         state.update_project_state(self.root, "## [PLAN]\n- [x] completed\n- [ ] next step")
@@ -455,15 +559,15 @@ class Project(unittest.TestCase):
         self.exchange(["@@@READ: m.py@@@", "@@@READ: m.py@@@", WRITE + "\n" + UPDATE, DONE])
         self.assertEqual(session.run_session(self.root, "fix", None, commands=self.shell), 0)
         prompts = [c.args[0] for c in self.driver.send_prompt.call_args_list]
-        self.assertEqual(["[READ_WATCHDOG]" in p for p in prompts], [False, False, True, False])
+        self.assertEqual(["\n[READ_WATCHDOG]" in p for p in prompts], [False, False, True, False])
 
     def test_read_streak_and_repeated_slice(self):
         (self.root / "m.py").write_text("a\nb\n", encoding="utf-8")
         self.exchange(["@@@TREE@@@", "@@@READ: m.py@@@", "@@@SLICE: m.py:1-1@@@", DONE])
         self.assertEqual(session.run_session(self.root, "inspect", None, commands=self.shell), 0)
         prompts = [c.args[0] for c in self.driver.send_prompt.call_args_list]
-        self.assertFalse(any("[READ_WATCHDOG]" in p for p in prompts[:3]))
-        self.assertIn("[READ_WATCHDOG]", prompts[3])
+        self.assertFalse(any("\n[READ_WATCHDOG]" in p for p in prompts[:3]))
+        self.assertIn("\n[READ_WATCHDOG]", prompts[3])
         history = ChatHistory()
         read = dict(type="SLICE", path="m.py", start=1, end=2, ok=True)
         history.record([read])

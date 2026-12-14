@@ -23,8 +23,7 @@ class FileScope:
         return tuple(part.casefold() for part in path.parts)
 
     def _protected(self, parts):
-        if _PRIVATE.intersection(parts):
-            return True
+        # Match basenames at any depth, including dotfiles, and project-relative globs.
         for pattern in self.patterns:
             names = ("/".join(parts[:index]) for index in range(1, len(parts) + 1)) if "/" in pattern else parts
             if any(fnmatchcase(name, pattern) for name in names):
@@ -37,7 +36,8 @@ class FileScope:
         requested = self._parts(relative)
         actual = self._parts(target.relative_to(self.root))
         allowed_log = action in _READ_ACTIONS and requested in _READABLE_LOGS and actual == requested
-        if not allowed_log and (self._protected(requested) or self._protected(actual)):
+        private = _PRIVATE.intersection(requested) or _PRIVATE.intersection(actual)
+        if (private and not allowed_log) or self._protected(requested) or self._protected(actual):
             raise ValueError("Access to a protected project path is denied")
         if target != self.root.joinpath(*relative.parts):
             raise ValueError("Aliases to project files are not allowed")

@@ -5,7 +5,8 @@ import shlex
 
 
 _KINDS = "TREE|READ|SLICE|TAIL|FIND|WRITE|PATCH|RUN|STATE|UPDATE_GRAFT|SAY|ASK|DONE"
-_START = re.compile(rf"(@@@|<<<)({_KINDS}|SEARCH|REPLACE|END)\b")
+_START = re.compile(rf"@@@({_KINDS}|SEARCH|REPLACE|END)\b")
+_LEGACY_ACTION = re.compile(rf"<<<(?:{_KINDS}|SEARCH|REPLACE|END)\b")
 _ARGUMENT_ACTIONS = {"TREE", "READ", "SLICE", "TAIL", "FIND", "WRITE", "PATCH"}
 _FENCE = re.compile(r"(\x60{3,4})(?:[ \t]*[\w+.-]+)?[ \t]*")
 MAX_RESPONSE_LINES = 600
@@ -44,13 +45,13 @@ def _response_lines(response):
     return lines[first:]
 
 
-def _body(lines, index, prefix, *ends):
+def _body(lines, index, *ends):
     start = index
     while index < len(lines):
         tag = lines[index].strip()
         if tag in ends:
             return lines[start:index], tag, index + 1
-        if tag.startswith(prefix) and _START.match(tag):
+        if _START.match(tag):
             raise ParseError(f"Line {index + 1}: expected {' or '.join(ends)}, got {tag}")
         index += 1
     raise ParseError(f"Missing {' or '.join(ends)} after line {start}")
@@ -70,27 +71,38 @@ def _words(text):
 
 
 def _arguments(kind, argument):
-    if kind in {"READ", "WRITE", "PATCH"} and argument:
+    if kind == "READ":
+        words = _words(argument)
+        if len(words) != 1 or not words[0].strip():
+            raise ParseError('READ requires one path. Quote paths containing spaces.')
+        return {"path": words[0]}
+    if kind in {"WRITE", "PATCH"} and argument:
         return {"path": _unquote(argument)}
     if kind == "SLICE":
         match = re.fullmatch(r"(.+):([0-9]+)-([0-9]+)", _unquote(argument))
         if match:
             return {"path": _unquote(match[1]), "start": int(match[2]), "end": int(match[3])}
     if kind == "TAIL" and argument:
-        path, _, count = argument.rpartition(" ")
-        if path and re.fullmatch(r"[+-]?[0-9]+", count):
-            return {"path": _unquote(path.rstrip()), "count": int(count)}
-        return {"path": _unquote(argument), "count": 50}
+        words = _words(argument)
+        if not 1 <= len(words) <= 2 or not words[0].strip():
+            raise ParseError("TAIL requires one path and an optional count")
+        if len(words) == 2 and not re.fullmatch(r"[+-]?[0-9]+", words[1]):
+            raise ParseError("TAIL count must be an integer")
+        count = int(words[1]) if len(words) == 2 else 50
+        if not 1 <= count <= 200:
+            raise ParseError("TAIL count must be between 1 and 200")
+        return {"path": words[0], "count": count}
     if kind == "TREE":
         words = _words(argument)
         if not words:
             return {"path": ".", "depth": 2}
-        if len(words) == 1:
-            if re.fullmatch(r"[+-]?[0-9]+", words[0]):
-                return {"path": ".", "depth": int(words[0])}
+        if len(words) <= 2 and re.fullmatch(r"[+-]?[0-9]+", words[-1]):
+            depth = int(words[-1])
+            if depth <= 0:
+                raise ParseError("TREE depth must be positive")
+            return {"path": words[0] if len(words) == 2 else ".", "depth": depth}
+        if len(words) == 1 and words[0]:
             return {"path": words[0], "depth": 2}
-        if len(words) == 2 and re.fullmatch(r"[+-]?[0-9]+", words[1]):
-            return {"path": words[0], "depth": int(words[1])}
     if kind == "FIND":
         words = _words(argument)
         if 1 <= len(words) <= 2 and words[0]:
@@ -98,20 +110,20 @@ def _arguments(kind, argument):
     raise ParseError(f"Invalid arguments for {kind}")
 
 
-def _parse_hunks(lines, index, prefix, suffix):
-    starts = (f"{prefix}SEARCH{suffix}", "<<<SEARCH")
-    separators = (f"{prefix}REPLACE{suffix}", "===")
-    end = f"{prefix}END{suffix}"
+def _parse_hunks(lines, index):
+    starts = ("@@@SEARCH@@@", "<<<SEARCH")
+    separators = ("@@@REPLACE@@@", "===")
+    end = "@@@END@@@"
     hunks = []
     while index < len(lines) and lines[index].strip() in starts:
         # Normalize only structural lines in a PATCH, leaving every payload line intact.
         opening = lines[index].strip()
-        search, separator, index = _body(lines, index + 1, prefix, *separators, *starts, ">>>")
+        search, separator, index = _body(lines, index + 1, *separators, *starts, ">>>")
         if separator not in separators:
             raise ParseError("PATCH requires a replacement separator")
         if not search or not "\n".join(search):
             raise ParseError("PATCH requires a non-empty SEARCH block")
-        replacement, terminator, index = _body(lines, index, prefix, ">>>", end, *starts, *separators)
+        replacement, terminator, index = _body(lines, index, ">>>", end, *starts, *separators)
         if terminator in separators:
             raise ParseError("PATCH contains a second replacement separator")
         if terminator != ">>>":
@@ -125,12 +137,12 @@ def _parse_hunks(lines, index, prefix, suffix):
     raise ParseError(f"Line {index + 1}: expected a PATCH search block or {end}")
 
 
-def _header_arguments(tag, prefix, kind, suffix):
-    return re.fullmatch(rf"{prefix}{kind}:[ \t]*(.*?){suffix}", tag)
+def _header_arguments(tag, kind):
+    return re.fullmatch(rf"@@@{kind}:[ \t]*(.*?)@@@", tag)
 
 
-def _inline_run(tag, prefix, suffix):
-    return re.fullmatch(rf"{prefix}RUN{suffix}[ \t]+(.+?)[ \t]+{prefix}END{suffix}", tag)
+def _inline_run(tag):
+    return re.fullmatch(r"@@@RUN@@@[ \t]+(.+?)[ \t]+@@@END@@@", tag)
 
 
 def contains_action_tag(response):
@@ -140,18 +152,17 @@ def contains_action_tag(response):
         start = _START.match(tag)
         if not start:
             continue
-        prefix, kind = start.groups()
-        suffix = "@@@" if prefix == "@@@" else ">>>"
+        kind = start[1]
         if kind in _ARGUMENT_ACTIONS:
-            argument = _header_arguments(tag, prefix, kind, suffix)
-            if argument or (kind == "TREE" and tag == f"{prefix}TREE{suffix}"):
+            argument = _header_arguments(tag, kind)
+            if argument or tag == "@@@TREE@@@":
                 try:
                     _arguments(kind, argument[1].strip() if argument else "")
                 except ValueError:
                     continue
                 return True
         elif kind not in {"SEARCH", "REPLACE", "END"}:
-            if tag == f"{prefix}{kind}{suffix}" or (kind == "RUN" and _inline_run(tag, prefix, suffix)):
+            if tag == f"@@@{kind}@@@" or (kind == "RUN" and _inline_run(tag)):
                 return True
     return False
 
@@ -159,44 +170,44 @@ def contains_action_tag(response):
 def parse_response(response, *, enforce_workflow=False):
     lines = _response_lines(response)
     actions = []
-    modern_write = False
+    has_write = False
     index = 0
     while index < len(lines):
         tag = lines[index].strip()
         index += 1
+        if _LEGACY_ACTION.match(tag):
+            raise ParseError(f"Line {index}: action tags must start with @@@")
         start = _START.match(tag)
         if not start:
             continue
         if actions and actions[-1]["type"] in {"ASK", "DONE"}:
-            if {actions[-1]["type"], start[2]} == {"ASK", "DONE"}:
+            if {actions[-1]["type"], start[1]} == {"ASK", "DONE"}:
                 raise ParseError("ASK and DONE cannot be combined in one turn")
             raise ParseError(f"Line {index}: {actions[-1]['type']} must be the final action")
-        prefix, kind = start.groups()
-        suffix = "@@@" if prefix == "@@@" else ">>>"
-        end = f"{prefix}END{suffix}"
+        kind = start[1]
         action = {"type": kind}
-        argument = _header_arguments(tag, prefix, kind, suffix)
-        inline_run = kind == "RUN" and _inline_run(tag, prefix, suffix)
+        argument = _header_arguments(tag, kind)
+        inline_run = kind == "RUN" and _inline_run(tag)
         if kind in _ARGUMENT_ACTIONS:
-            if not argument and not (kind == "TREE" and tag == f"{prefix}TREE{suffix}"):
+            if not argument and tag != "@@@TREE@@@":
                 raise ParseError(f"Line {index}: invalid {kind} tag")
             try:
                 action.update(_arguments(kind, argument[1].strip() if argument else ""))
             except ValueError as error:
                 raise ParseError(str(error)) from error
             if kind in {"WRITE", "PATCH"}:
-                modern_write |= prefix == "@@@"
+                has_write = True
             if kind == "WRITE":
-                body, _, index = _body(lines, index, prefix, end)
+                body, _, index = _body(lines, index, "@@@END@@@")
                 action["content"] = "".join(line + "\n" for line in body)
             elif kind == "PATCH":
-                action["hunks"], index = _parse_hunks(lines, index, prefix, suffix)
+                action["hunks"], index = _parse_hunks(lines, index)
         elif inline_run:
             action["command"] = inline_run[1].strip()
-        elif tag != f"{prefix}{kind}{suffix}" or kind in {"END", "SEARCH", "REPLACE"}:
+        elif tag != f"@@@{kind}@@@" or kind in {"END", "SEARCH", "REPLACE"}:
             raise ParseError(f"Line {index}: invalid protocol tag {tag}")
         elif kind != "DONE":
-            body, _, index = _body(lines, index, prefix, end)
+            body, _, index = _body(lines, index, "@@@END@@@")
             content = "\n".join(body)
             if not content.strip():
                 raise ParseError(f"{kind} requires a non-empty body")
@@ -208,7 +219,7 @@ def parse_response(response, *, enforce_workflow=False):
 
     if not actions:
         raise ParseError("The response contains no GRAFT actions")
-    if enforce_workflow and modern_write:
+    if enforce_workflow and has_write:
         work = [action for action in actions if action["type"] not in {"SAY", "ASK", "DONE"}]
         if work[-1]["type"] != "UPDATE_GRAFT" or sum(action["type"] == "UPDATE_GRAFT" for action in work) != 1:
             raise ParseError("A write turn must end with one UPDATE_GRAFT block before optional SAY, ASK or DONE")

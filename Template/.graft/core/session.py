@@ -34,7 +34,7 @@ _PROTOCOL_NUDGE = (
 
 def _chatgpt_prose(driver, response):
     return (isinstance(driver, AutoDriver) and driver.provider == "chatgpt" and bool(response.strip())
-            and "@@@" not in response and not contains_action_tag(response))
+            and "@@@" not in response and "<<<" not in response and not contains_action_tag(response))
 
 
 def _log_result(log, result, target=None):
@@ -352,9 +352,9 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             failed_verification = None if verification["ok"] else verification
         waiting_for_read = any(report["type"] in INSPECTIONS for report in reports)
         denied_run = any(report["type"] == "RUN" and report.get("skipped") for report in reports)
-        open_plan = done and not only_say and has_open_plan(project_dir)
-        action_failed = any(report["type"] in {"WRITE", "PATCH", "RUN"} and not report["ok"]
-                            and not report.get("skipped") for report in reports)
+        open_plan = explicit_done and has_open_plan(project_dir)
+        action_failed = any(not report["ok"] and not report.get("skipped") and report["type"] != "VERIFY"
+                            for report in reports)
         if done and action_failed:
             reports.append({"type": "DONE", "ok": False, "error": "Ignored because an action failed in this turn"})
         elif done and failed_verification is not None:

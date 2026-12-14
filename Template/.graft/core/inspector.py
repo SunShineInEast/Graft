@@ -4,6 +4,7 @@ import re
 from collections import deque
 from itertools import islice
 
+from core.project_files import SCAN_EXCLUDED_DIRS
 from core.security import FileScope
 
 
@@ -26,7 +27,8 @@ def project_entries(directory, depth=None, *, scope=None, skip_envs=False):
         if not scope.visible(entry):
             continue
         if entry.is_dir():
-            if skip_envs and entry.name.casefold() in {"venv", ".venv"}:
+            name = entry.name.casefold()
+            if name in SCAN_EXCLUDED_DIRS or (skip_envs and name in {"venv", ".venv"}):
                 continue
             yield entry, 1, True
             for child, level, is_dir in project_entries(entry, None if depth is None else depth - 1,
@@ -148,8 +150,8 @@ def inspect_project(project_root, action):
         if kind == "FIND":
             result = _find(scope, target, action["pattern"])
         elif kind == "TREE":
-            if not target.is_dir() or action["depth"] < 0:
-                raise ValueError("TREE requires a directory and a non-negative depth")
+            if not target.is_dir() or action["depth"] <= 0:
+                raise ValueError("TREE requires a directory and a positive depth")
             entries = [
                 f"{'  ' * (level - 1)}{_tree_label(path, is_dir)}"
                 for path, level, is_dir in project_entries(target, action["depth"], scope=scope, skip_envs=True)

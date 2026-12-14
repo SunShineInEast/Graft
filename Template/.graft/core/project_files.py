@@ -5,6 +5,11 @@ import time
 from pathlib import Path, PureWindowsPath
 
 
+SCAN_EXCLUDED_DIRS = frozenset({
+    "node_modules", "dist", "build", ".next", "target", ".pytest_cache", ".mypy_cache",
+})
+
+
 _INVALID_COMPONENT = re.compile(r'[<>:"|?*\x00-\x1f]')
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]", re.IGNORECASE)
 

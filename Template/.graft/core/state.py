@@ -20,7 +20,7 @@ _TITLES = {
     "ANCHOR": "Current Turn Directive",
 }
 _PITFALLS = (
-    "- Dùng `py` thay vì `python` trên Windows.",
+    "- Dùng `python.exe` trên Windows.",
     "- Dùng lệnh tương thích Windows. Tránh `rm -rf`, `&&` và `./` kiểu POSIX.",
     "- Lưu tệp văn bản bằng UTF-8 no-BOM.",
 )
@@ -228,6 +228,8 @@ def parse_state_update(state_block):
     if not headings or headings[0][1] != 0:
         raise StateError("UPDATE_GRAFT must start with a live project heading, such as ## [SPEC]")
     updates = _parse_sections(text, headings)
+    if not any(updates.values()):
+        raise StateError("UPDATE_GRAFT requires at least one non-empty live section. [RULES] is read-only.")
     for key, body in updates.items():
         if not body or any(_TOP_HEADING.match(line) or _FENCE.match(line) for line in body.splitlines()):
             raise StateError(f"Use non-empty Markdown notes without top-level headings or fences in [{key}]")
