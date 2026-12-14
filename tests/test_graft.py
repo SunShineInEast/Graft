@@ -156,7 +156,7 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(state.StateError):
             state.parse_state_update("## 1. Tổng quan dự án\nOld goal")
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             path = root / ".graft" / "GRAFT.md"
             path.parent.mkdir()
             legacy = "## 1. Tổng quan dự án\nSaved goal\n## Giao thức phản hồi\n"
@@ -219,7 +219,7 @@ class Project(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.folder = self.root / ".graft"
         self.folder.mkdir()
         self.replace(config, "SETTINGS_PATH", self.folder / "settings.json")
