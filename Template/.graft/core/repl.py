@@ -3,6 +3,7 @@
 import shutil
 import subprocess
 
+from core.bug_logger import DEBUG_REQUEST
 from core.config import get_setting
 from core.inspector import inspect_project
 from core.runner import run_command
@@ -21,14 +22,16 @@ class Repl:
         commands = self.commands
         if commands.broker.answer(line):
             return
-        parts = line.removeprefix("/").split(maxsplit=1)
-        if not parts:
+        if not line.strip():
             return
-        verb, *args = parts
-        verb = verb.lower()
+        if not line.startswith("/"):
+            self._start_task(line)
+            return
+        verb, *args = line.split(maxsplit=1)
+        verb = verb[1:].lower()
         text = args[0] if args else ""
         if verb in {"btw", "run", "steer"} and not text:
-            print(f"Usage: {verb} <{'command' if verb == 'run' else 'text'}>")
+            print(f"Usage: /{verb} <{'command' if verb == 'run' else 'text'}>")
         elif verb == "btw":
             if self.side and self.side.running:
                 print("GRAFT-BTW is already running.")
@@ -47,11 +50,20 @@ class Repl:
             self._inspect({"type": "READ", "path": text.strip('"')})
         elif verb == "diff" and not text:
             self._diff()
-        elif not commands.dispatch(line):
-            if self.main and self.main.running:
-                print("A task is already running. Use steer to add instructions.")
-            else:
-                self.main = Job("Task", lambda control: self.run_task(line, control), commands.log, notify=commands.notify)
+        elif verb in {"debug", "fix-bug"} and not text:
+            commands.bugs.ensure_file()
+            self._start_task(DEBUG_REQUEST)
+        elif verb in {"tree", "read", "diff", "debug", "fix-bug"}:
+            print(f"Usage: /{verb}" + (" <file>" if verb == "read" else ""))
+        else:
+            commands.dispatch(line)
+
+    def _start_task(self, request):
+        if self.main and self.main.running:
+            print("A task is already running. Use /steer to add instructions.")
+            return
+        commands = self.commands
+        self.main = Job("Task", lambda control: self.run_task(request, control), commands.log, notify=commands.notify)
 
     def _control(self, verb, text):
         if not self.main or not self.main.running:
@@ -73,6 +85,7 @@ class Repl:
         result = run_command(self.commands.project_dir, command, control=control,
                              emit=lambda name, text: self.commands.log.dump(f"[DIRECT RUN {name}] {text}"))
         self.commands.log.write(f"[DIRECT RUN] exit {result['exit_code']}")
+        self.commands.bugs.command("RUN", command, result)
         for key in ("stdout", "stderr"):
             if result[key]:
                 self.commands.notify(result[key])

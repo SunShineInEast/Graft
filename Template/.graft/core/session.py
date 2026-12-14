@@ -7,6 +7,7 @@ from contextlib import ExitStack
 
 from core.approval import approve_run
 from core.attachments import resolve_references
+from core.bug_logger import BugLog
 from core.config import ConfigError, load_settings
 from core.inspector import INSPECTIONS, inspect_project
 from core.parser import ParseError, parse_response
@@ -18,7 +19,7 @@ from core.state import StateError, has_open_plan, parse_state_update, start_task
 from core.work import held
 from drivers.auto import AutoDriver, CDPConnectionError
 from drivers.browser import BrowserError
-from drivers.cdp import PromptSubmissionError
+from drivers.cdp import AutoTurnError
 from drivers.semi import SemiDriver
 
 
@@ -32,6 +33,7 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
             if action["type"] == "UPDATE_GRAFT":
                 parse_state_update(action["content"])
     except (ParseError, StateError) as error:
+        BugLog(project_dir).failure("PARSE", error)
         return [{"type": "PARSE", "ok": False, "error": str(error)}], False
 
     reports = []
@@ -83,6 +85,8 @@ def _apply_actions(project_dir, response, assume_yes, *, commands=None, control=
         else:
             reports.append(apply_file_action(project_dir, action))
         result = reports[-1]
+        if kind == "PATCH" and not result["ok"]:
+            BugLog(project_dir).failure("PATCH", f"{target!r}: {result['error']}")
         log(f"[{kind}] {'OK' if result['ok'] else 'Failed or declined'}"
             + (f" (exit {result['exit_code']})" if "exit_code" in result else ""))
         dump(json.dumps(result, ensure_ascii=False))
@@ -94,6 +98,7 @@ def _run_logged(project_dir, kind, command, *, control=None, log=None):
     if log is not None:
         options["emit"] = lambda name, text: log(f"[{kind} {name}] {text}")
     result = run_command(project_dir, command, **options)
+    BugLog(project_dir).command(kind, command, result)
     record_command(project_dir, kind, command, result)
     return result
 
@@ -116,6 +121,7 @@ def _verify_changes(project_dir, reports, *, control=None, log=None, dump=None):
 
 
 def _fallback(project_dir, mock_response, commands, error, control=None):
+    commands.bugs.failure("CDP", error)
     warning = f"Warning: {error}. Falling back to semi for this session."
     commands.log.write(warning)
     if control is None:
@@ -165,7 +171,8 @@ def _exchange(driver, prompt, project_dir, mock_response, commands, connections,
             return driver, driver.receive_response()
         except DriverSettingsChanged:
             driver = _select_driver(project_dir, mock_response, commands, connections, control)
-        except PromptSubmissionError:
+        except AutoTurnError as error:
+            commands.bugs.failure("CDP", error)
             raise
         except CDPConnectionError as error:
             driver.close()
@@ -208,6 +215,7 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
         if guidance:
             prompt += f"\n\n## Updated user instructions\n\n{guidance}"
         commands.log.write(f"Turn {turn} started" + (f"\nSteer: {guidance}" if guidance else ""))
+        prior_bugs = commands.bugs.read()
         try:
             driver, response = _exchange(driver, prompt, project_dir, mock_response, commands, connections,
                                          control=control, images=images if turn == 1 else ())
@@ -222,6 +230,7 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
         except UserQuit:
             commands.notify("GRAFT run stopped by user.")
             return 0
+        explicit_done = done
         only_say = bool(reports) and all(report["type"] == "SAY" and report["ok"] for report in reports)
         done = done or only_say
         verification = _verify_changes(project_dir, reports, control=control, log=commands.log.write, dump=commands.log.dump)
@@ -241,6 +250,11 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             reports.append({"type": "DONE", "ok": False, "error": "Finish and check all steps in [PLAN] before DONE"})
         elif done:
             reports.append({"type": "DONE", "ok": True})
+        if all(report["ok"] for report in reports):
+            if verification is not None:
+                commands.bugs.resolved("VERIFY", prior_bugs)
+            elif explicit_done and any(report["type"] == "DONE" for report in reports):
+                commands.bugs.resolved("DONE", prior_bugs)
         mode, provider, _ = driver_settings()
         record = {
             "turn": turn, "mode": mode, "provider": provider, "driver": driver.name,

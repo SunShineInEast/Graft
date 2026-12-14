@@ -18,6 +18,8 @@ DEFAULT_SETTINGS = {
     "browser_profile_dir": "",
     "allowed_commands": [],
     "open_log_window": True,
+    "protected_paths": [".env", "*.pem", "*.key"],
+    "response_timeout": 180,
 }
 SETTINGS_PATH = Path(__file__).resolve().parents[1] / "settings.json"
 _LOCK = threading.RLock()
@@ -64,15 +66,17 @@ def load_settings():
             value = settings[key]
             if type(value) is not type(DEFAULT_SETTINGS[key]):
                 raise ConfigError(f"Invalid type for {key} in settings.json")
-        _validate_allowlist(settings["allowed_commands"])
+        for key in ("allowed_commands", "protected_paths"):
+            _validate_string_list(key, settings[key])
+        settings["response_timeout"] = _coerce("response_timeout", settings["response_timeout"])
         if needs_save:
             _save(settings)
         return settings
 
 
-def _validate_allowlist(value):
+def _validate_string_list(key, value):
     if not isinstance(value, list) or any(not isinstance(entry, str) for entry in value):
-        raise ConfigError("allowed_commands must be a JSON array of strings")
+        raise ConfigError(f"{key} must be a JSON array of strings")
     return value
 
 
@@ -111,13 +115,18 @@ def _coerce(key, value):
                 raise ConfigError(message) from error
         if type(value) is not int or not 1 <= value <= 65535:
             raise ConfigError(message)
-    if key == "allowed_commands":
+    if key == "response_timeout":
+        if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 10:
+            value = int(value)
+        if type(value) is not int or value <= 0:
+            raise ConfigError("response_timeout must be a positive integer in seconds")
+    if key in {"allowed_commands", "protected_paths"}:
         if isinstance(value, str):
             try:
                 value = json.loads(value)
             except json.JSONDecodeError as error:
-                raise ConfigError("allowed_commands must be a JSON array of strings") from error
-        return _validate_allowlist(value)
+                raise ConfigError(f"{key} must be a JSON array of strings") from error
+        return _validate_string_list(key, value)
     if key in {"auto_verify", "auto_launch_browser", "background_browser", "open_log_window"} and type(value) is not bool:
         if isinstance(value, str):
             normalized = value.strip().lower()

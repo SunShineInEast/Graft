@@ -3,27 +3,27 @@
 import re
 from collections import deque
 from itertools import islice
-from pathlib import Path
 
-from core.project_files import resolve_project_path
+from core.security import FileScope
 
 
 INSPECTIONS = {"TREE", "READ", "SLICE", "TAIL", "FIND"}
 _LINE_LIMIT = 200
 _FIND_LIMIT = 50
-_IGNORED = {".graft", ".git", "__pycache__"}
 
 
-def project_entries(directory, depth=None):
+def project_entries(directory, depth=None, *, scope=None):
     """Yield (path, relative depth, is_directory) in display order."""
     if depth == 0:
         return
+    if scope is None:
+        scope = FileScope(directory)
     for entry in sorted(directory.iterdir(), key=lambda path: (path.name.casefold(), path.name)):
-        if entry.name.casefold() in _IGNORED or entry.is_symlink() or entry.resolve() != entry:
+        if not scope.visible(entry):
             continue
         if entry.is_dir():
             yield entry, 1, True
-            for child, level, is_dir in project_entries(entry, None if depth is None else depth - 1):
+            for child, level, is_dir in project_entries(entry, None if depth is None else depth - 1, scope=scope):
                 yield child, level + 1, is_dir
         elif entry.is_file():
             yield entry, 1, False
@@ -84,10 +84,10 @@ def _find_in_file(path, pattern):
         previous.append(nearby.popleft())
 
 
-def _find(root, target, expression):
+def _find(scope, target, expression):
     pattern = re.compile(expression)
     if target.is_dir():
-        paths = (path for path, _, is_dir in project_entries(target) if not is_dir)
+        paths = (path for path, _, is_dir in project_entries(target, scope=scope) if not is_dir)
     elif target.is_file():
         paths = (target,)
     else:
@@ -98,7 +98,7 @@ def _find(root, target, expression):
             for number, context in _find_in_file(path, pattern):
                 if len(matches) == _FIND_LIMIT:
                     return {"matches": matches, "truncated": True}
-                matches.append({"path": path.relative_to(root).as_posix(), "line": number, "context": context})
+                matches.append({"path": path.relative_to(scope.root).as_posix(), "line": number, "context": context})
         except (UnicodeError, OSError, ValueError):
             if target.is_file():
                 raise
@@ -109,17 +109,16 @@ def inspect_project(project_root, action):
     kind = action["type"]
     report = action.copy()
     try:
-        root = Path(project_root).resolve()
-        target = resolve_project_path(root, action["path"], allow_root=kind in {"FIND", "TREE"})
+        scope = FileScope(project_root)
+        target = scope.resolve(action["path"], kind)
         if kind == "FIND":
-            result = _find(root, target, action["pattern"])
+            result = _find(scope, target, action["pattern"])
         elif kind == "TREE":
             if not target.is_dir() or action["depth"] < 0:
                 raise ValueError("TREE requires a directory and a non-negative depth")
-            visible = not any(part.casefold() in _IGNORED for part in target.relative_to(root).parts)
             entries = [
                 f"{'  ' * (level - 1)}{path.name}{'/' if is_dir else ''}"
-                for path, level, is_dir in project_entries(target, action["depth"] if visible else 0)
+                for path, level, is_dir in project_entries(target, action["depth"], scope=scope)
             ]
             result = {"content": "\n".join(entries), "entry_count": len(entries)}
         else:

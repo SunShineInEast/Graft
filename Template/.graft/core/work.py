@@ -107,14 +107,15 @@ class ConsoleBroker:
                     self._pending.remove(item)
 
     def answer(self, line):
-        choice = line.strip().removeprefix("/").lower()
-        if line.strip().lower() in {"/cancel", "/exit", "/quit", "/resume", "/pause"}:
+        choice = line.strip().lower()
+        reply = line.startswith("/") and choice == "/reply"
+        if line.startswith("/") and not reply:
             return False
         with self._lock:
             pending = [entry for entry in self._pending if not entry.control.cancelled.is_set()]
             item = next((entry for entry in pending if entry.kind != "clipboard"), None)
             if item is None:
-                if choice not in {"", "reply"} or not pending:
+                if (choice and not reply) or not pending:
                     return False
                 item = pending[0]
             if item.kind == "approval" and choice not in {"deny", "n", "d", "accept", "y", "always", "a", ""}:

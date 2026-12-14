@@ -124,8 +124,23 @@ FOCUS_COMPOSER = _EDITOR + """
 """
 
 
+_CHATGPT_SETTLEMENT = """
+    const key = Symbol.for('graft.chatgpt.composer');
+    if (document.readyState !== 'complete' || busy || !editor) {
+        delete globalThis[key];
+        const reason = document.readyState !== 'complete' ? 'the page is still loading' :
+            busy ? 'a reply is still generating' : 'no visible composer';
+        return {ready: false, reason};
+    }
+    if (prompt !== true || globalThis[key] !== editor) {
+        globalThis[key] = editor;
+        return {ready: false, reason: 'the React composer has not settled'};
+    }
+"""
+
+
 def locate_chatgpt(read_response):
-    return _EDITOR + _REQUIRE_READY + f"""
+    return _EDITOR + _CHATGPT_SETTLEMENT + f"""
         editor.scrollIntoView({{block: 'center', inline: 'nearest'}});
         const bounds = editor.getBoundingClientRect();
         const left = Math.max(bounds.left, 0), right = Math.min(bounds.right, innerWidth);
@@ -138,6 +153,14 @@ def locate_chatgpt(read_response):
 
 CHATGPT_FOCUSED = _EDITOR + """
     return Boolean(editor && (document.activeElement === editor || editor.contains(document.activeElement)));
+"""
+
+CHATGPT_PASTE_STATUS = _EDITOR + """
+    if (!editor) return 'unavailable';
+    const normalize = text => text.replace(/\\s+/g, ' ').trim();
+    const current = normalize(editor.value ?? editor.innerText ?? content(editor));
+    if (current === normalize(prompt)) return 'verified';
+    return current ? 'changed' : 'empty';
 """
 
 _CHATGPT_BUTTON = """
@@ -165,18 +188,18 @@ _CHATGPT_SUBMISSION = """
     const userCount = document.querySelectorAll('[data-message-author-role="user"]').length;
     const assistantCount = document.querySelectorAll('[data-message-author-role="assistant"]').length;
     const submitted = busy || (editor && !content(editor).trim()) ||
-        userCount > prompt.userCount || assistantCount > prompt.count;
+        userCount > prompt.userCount;
 """
 
 CHATGPT_POST_SEND = _EDITOR + _CHATGPT_SUBMISSION + """
-    return {ready: Boolean(submitted)};
+    return {ready: Boolean(submitted), started: busy || assistantCount > prompt.count};
 """
 
 CHATGPT_RETRY_SEND = _EDITOR + _CHATGPT_SUBMISSION + _CHATGPT_BUTTON + """
-    if (submitted) return 'submitted';
-    if (!editor || !content(editor).trim() || draft !== prompt.draft || !button) return 'unavailable';
+    if (submitted) return {state: 'submitted', started: busy || assistantCount > prompt.count};
+    if (!editor || !content(editor).trim() || draft !== prompt.draft || !button) return {state: 'unavailable'};
     button.click();
-    return 'clicked';
+    return {state: 'clicked'};
 """
 
 UPLOAD_READY_TO_SEND = _EDITOR + """

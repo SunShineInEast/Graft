@@ -8,5 +8,7 @@
   "background_browser": true,
   "browser_profile_dir": "",
   "allowed_commands": [],
-  "open_log_window": true
+  "open_log_window": true,
+  "protected_paths": [".env", "*.pem", "*.key"],
+  "response_timeout": 180
 }

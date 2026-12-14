@@ -7,7 +7,7 @@ from core.config import get_setting
 from core.work import held
 from drivers.auto import AutoDriver, CDPConnectionError
 from drivers.browser import BrowserError
-from drivers.cdp import PromptSubmissionError
+from drivers.cdp import AutoTurnError
 from drivers.semi import SemiDriver
 from drivers.targets import PROVIDER_PAGES
 
@@ -44,9 +44,11 @@ def answer_btw(commands, question, control):
                     driver.attach_images(images)
                     driver.send_prompt(prompt)
                 response = driver.receive_response()
-        except PromptSubmissionError:
+        except AutoTurnError as error:
+            commands.bugs.failure("CDP", error)
             raise
         except (BrowserError, CDPConnectionError) as error:
+            commands.bugs.failure("CDP", error)
             commands.log.write(f"[BTW] CDP fallback: {error}")
             commands.notify(f"Warning: GRAFT-BTW is using the clipboard: {error}")
             response = _clipboard_answer(commands, prompt, images, control)

@@ -5,6 +5,7 @@ import subprocess
 import sys
 from threading import Lock
 
+from core.bug_logger import BugLog
 from core.config import ConfigError, change_allowlist, format_status, get_setting, load_settings, set_setting
 from core.log_viewer import LiveLog
 from core.terminal import Terminal
@@ -13,20 +14,21 @@ from drivers.browser import BrowserError, BrowserManager
 from drivers.targets import PROVIDER_PAGES
 
 
-_HELP = """Commands (optional leading /)
-  help, status, show (or login), hide, tile, rotate, clear, exit, quit
-  refresh (or reload), refresh log, newchat
-  log clear (or clear log), log clean (or strip), log tail [N], log copy
-  btw <question>, steer <instructions>, pause, resume, cancel
-  run <command>, tree, read <file>, diff
-  allowlist | allowlist remove <number> | allowlist clear
+_HELP = """Commands (a leading / is required)
+  /help, /status, /show (/login), /hide, /tile, /rotate, /clear, /exit, /quit
+  /refresh (/reload), /refresh log, /newchat
+  /log clear (/clear log), /log clean (/log strip), /log tail [N], /log copy
+  /btw <question>, /steer <instructions>, /pause, /resume, /cancel
+  /run <command>, /tree, /read <file>, /diff
+  /allowlist | /allowlist remove <number> | /allowlist clear
+  /buglog, /debug (/fix-bug)
   Attach a file with @path or @"path with spaces"; use /clip for a clipboard image.
-  Approvals: n/d (deny), y (once), a (always); reply reads a pending clipboard response.
-  mode <semi|auto> or semi / auto
-  provider <gemini|chatgpt> or gemini / chatgpt
-  config list | get <key> | set <key> <value>
-  yes [on|off]
-  Any other line is a task at the GRAFT prompt."""
+  Approvals: n/d (deny), y (once), a (always). /reply reads a pending clipboard response.
+  /mode <semi|auto>, /semi, /auto
+  /provider <gemini|chatgpt>, /gemini, /chatgpt
+  /config list | /config get <key> | /config set <key> <value>
+  /yes [on|off]
+  Text without a leading / is a task at the GRAFT prompt."""
 
 
 class UserQuit(Exception):
@@ -52,6 +54,7 @@ class ShellCommands:
         self.assume_yes = assume_yes
         self.browser = browser if browser is not None else BrowserManager(project_dir)
         self.log = LiveLog(project_dir)
+        self.bugs = BugLog(project_dir)
         self.terminal = Terminal()
         self.browser.notify_warning = self._browser_warning
         self.broker = None
@@ -62,6 +65,7 @@ class ShellCommands:
             try:
                 self.browser.ensure_browser_running()
             except BrowserError as error:
+                self.bugs.failure("CDP", error)
                 self.log.write(f"Warning: {error}. Tasks can fall back to semi.")
                 print(f"Warning: {error}. Tasks can fall back to semi.", file=sys.stderr)
             else:
@@ -77,16 +81,18 @@ class ShellCommands:
     def _activate_when_idle(self):
         if self.auto_input.acquire(blocking=False):
             try:
-                self.activate_provider_tab(self.log.write, excluded_targets=self.browser.side_targets)
+                self.activate_provider_tab(self.log.write, excluded_targets=self.browser.side_targets, bugs=self.bugs)
             finally:
                 self.auto_input.release()
 
     @staticmethod
-    def activate_provider_tab(log=None, *, excluded_targets=()):
+    def activate_provider_tab(log=None, *, excluded_targets=(), bugs=None):
         try:
             with AutoDriver(excluded_targets=excluded_targets) as driver:
                 driver.activate_tab()
         except CDPConnectionError as error:
+            if bugs is not None:
+                bugs.failure("CDP", error)
             message = f"Warning: Could not activate the provider tab: {error}"
             if log is not None:
                 log(message)
@@ -103,18 +109,22 @@ class ShellCommands:
         print(_HELP)
 
     def dispatch(self, line):
-        parts = line.strip().removeprefix("/").split(maxsplit=3)
-        if not parts:
-            return True
+        if not line.startswith("/"):
+            return False
+        parts = line.split(maxsplit=3)
         command, *args = parts
-        command = command.lower()
+        typed = command
+        command = command[1:].lower()
         if command not in {"help", "status", "show", "login", "hide", "mode", "semi", "auto", "provider", "gemini", "chatgpt",
                            "config", "yes", "clear", "exit", "quit", "tile", "rotate", "refresh", "reload", "newchat",
-                           "allowlist", "log"}:
-            return False
+                           "allowlist", "log", "buglog"}:
+            print(f"Unknown command {typed!r}. Type /help for available commands.")
+            return True
         try:
             self._run(command, args)
         except (BrowserError, CDPConnectionError, ConfigError, OSError, subprocess.SubprocessError, ValueError) as error:
+            if isinstance(error, (BrowserError, CDPConnectionError)):
+                self.bugs.failure("CDP", error)
             self.log.write(f"Warning: {error}")
             print(f"graft: error: {error}")
         return True
@@ -126,6 +136,8 @@ class ShellCommands:
             print(_HELP)
         elif command == "status" and not args:
             self._status()
+        elif command == "buglog" and not args:
+            print(self.bugs.read() or "No bugs have been logged.")
         elif command in {"show", "login"} and not args:
             self.browser.show_browser()
         elif command == "hide" and not args:
@@ -185,6 +197,7 @@ class ShellCommands:
                 with AutoDriver():
                     print("CDP: reachable")
             except CDPConnectionError as error:
+                self.bugs.failure("CDP", error)
                 print(f"CDP: unavailable ({error})")
 
     def _browser_page(self, command):
@@ -195,6 +208,7 @@ class ShellCommands:
                 result = driver.page_command("Page.navigate", url=url)
                 if result.get("errorText"):
                     raise CDPConnectionError(result["errorText"])
+                driver.wait_for_page(url, result.get("loaderId"))
             else:
                 driver.page_command("Page.reload", ignoreCache=True)
 
@@ -220,7 +234,7 @@ class ShellCommands:
             change_allowlist(remove)
             print(f"Removed allowlist entry {number}.")
         else:
-            print("Usage: allowlist [remove <number> | clear]")
+            print("Usage: /allowlist [remove <number> | clear]")
 
     def _config(self, args):
         if args == ["list"]:
@@ -233,7 +247,7 @@ class ShellCommands:
                 value = value[1:-1]
             self._save(args[1], value)
         else:
-            print("Usage: config list | config get <key> | config set <key> <value>")
+            print("Usage: /config list | /config get <key> | /config set <key> <value>")
 
     def _save(self, key, value):
         saved = set_setting(key, value)

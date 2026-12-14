@@ -23,8 +23,16 @@ class CDPTimeoutError(CDPConnectionError):
     """A specific CDP request did not finish before its deadline."""
 
 
-class PromptSubmissionError(CDPConnectionError):
+class AutoTurnError(CDPConnectionError):
+    """An automatic turn that must end without resubmitting through the clipboard."""
+
+
+class PromptSubmissionError(AutoTurnError):
     """Prompt submission failed or was ambiguous and must not be replayed automatically."""
+
+
+class ChatResponseTimeout(AutoTurnError):
+    """The chat service did not start or finish responding before the deadline."""
 
 
 CDP_COMMAND_TIMEOUT = 4

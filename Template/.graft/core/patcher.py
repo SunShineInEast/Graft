@@ -1,9 +1,8 @@
 """Apply project-local file actions and report their results."""
 
 import re
-from pathlib import Path, PureWindowsPath
-
-from core.project_files import resolve_project_path, write_text_atomic
+from core.project_files import write_text_atomic
+from core.security import FileScope
 
 
 def _replace_hunk(contents, search, replacement):
@@ -40,10 +39,7 @@ def apply_file_action(project_dir, action):
     relative_path = action["path"]
     report = {"type": kind, "path": relative_path}
     try:
-        target = resolve_project_path(project_dir, relative_path)
-        graft_dir = (Path(project_dir) / ".graft").resolve()
-        if PureWindowsPath(relative_path).parts[0].casefold() == ".graft" or target.is_relative_to(graft_dir):
-            raise ValueError("Writes to .graft/ are not allowed")
+        target = FileScope(project_dir).resolve(relative_path, kind)
         if kind == "WRITE":
             contents = action["content"]
         elif kind == "PATCH":

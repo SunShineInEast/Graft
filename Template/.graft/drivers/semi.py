@@ -68,7 +68,7 @@ class SemiDriver(BaseDriver):
 
         while True:
             if self.control is not None and self.commands.broker is not None:
-                self.commands.broker.ask("clipboard", f"[{self.label}] Copy the AI response, then type reply or press Enter.", self.control)
+                self.commands.broker.ask("clipboard", f"[{self.label}] Copy the AI response, then type /reply or press Enter.", self.control)
                 if self.label == "GRAFT" and driver_settings() != self.settings:
                     raise DriverSettingsChanged
                 shortcut = ""
@@ -79,7 +79,7 @@ class SemiDriver(BaseDriver):
                     raise UserQuit from error
             if shortcut:
                 if not self.commands.dispatch(shortcut):
-                    self.commands.notify("Type help for commands or press Enter to read the clipboard.")
+                    self.commands.notify("Type /help for commands or press Enter to read the clipboard.")
                 if driver_settings() != self.settings:
                     raise DriverSettingsChanged
                 continue

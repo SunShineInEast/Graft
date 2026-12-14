@@ -7,6 +7,7 @@ from pathlib import Path
 from core.config import load_settings
 from core.inspector import project_entries
 from core.project_files import resolve_project_path, write_text_atomic
+from core.rules_spec import RULES
 
 
 _TITLES = {
@@ -63,6 +64,8 @@ def _headings(text):
 def _parse_sections(text, headings):
     sections = {}
     for index, (key, _, body_start) in enumerate(headings):
+        if key == "RULES":
+            continue
         if key not in _TITLES or key in sections:
             raise StateError(f"Unknown or repeated project heading [{key}]")
         end = headings[index + 1][1] if index + 1 < len(headings) else len(text)
@@ -101,13 +104,10 @@ def _load(project_root):
 
     headings = _headings(original)
     eol = "\r\n" if "\r\n" in original else "\n"
-    if headings and headings[0][0] == "RULES":
-        live = headings[1:]
-        fixed = original[:live[0][1]] if live else original.rstrip("\r\n") + eol * 2
-        sections = {**_DEFAULTS, **_parse_sections(original, live)}
+    fixed = ("# GRAFT\n\n" + RULES.rstrip() + "\n\n").replace("\n", eol)
+    if headings:
+        sections = {**_DEFAULTS, **_parse_sections(original, headings)}
     else:
-        rules = Path(__file__).with_name("workflow.md").read_text(encoding="utf-8").rstrip()
-        fixed = ("# GRAFT\n\n" + rules + "\n\n").replace("\n", eol)
         sections = _legacy_sections(original) if original else _DEFAULTS.copy()
     return path, original, fixed, sections, eol
 
