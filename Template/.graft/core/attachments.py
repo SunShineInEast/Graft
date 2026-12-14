@@ -8,7 +8,7 @@ from itertools import islice
 from pathlib import Path
 
 
-_REFERENCE = re.compile(r'(?<!\S)(?:/clip(?=\s|$)|@"([^"\r\n]+)"|@([^\s]+))')
+_REFERENCE = re.compile(r'(?<!\S)(?:/clip(?=\s|$)|@"([^"\r\n]+)"|@(?!@)([^\s"]+))')
 _IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
 _CLIP = """
 $ErrorActionPreference = 'Stop'
@@ -39,7 +39,9 @@ def resolve_references(project_dir, request):
         if match[0] == "/clip":
             images.append(capture_clip(project_dir))
             return ""
-        reference = match[1] or match[2]
+        reference = match[1] or match[2].rstrip(",.;)")
+        if not reference:
+            return match[0]
         path = (Path(project_dir) / Path(reference).expanduser()).resolve(strict=True)
         if not path.is_file():
             raise ValueError(f"Attachment is not a file: {reference}")

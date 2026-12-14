@@ -19,9 +19,9 @@ from core.state import (StateError, has_open_plan, parse_state_update, record_cl
                         sync_project_tree, turn_prompt, update_project_state)
 from core.supervisor import Supervisor
 from core.work import PendingAsk, held
-from drivers.auto import AutoDriver, CDPConnectionError
+from drivers.auto import AutoDriver, CDPConnectionError, ContextWindowFull
 from drivers.browser import BrowserError
-from drivers.cdp import AutoTurnError
+from drivers.cdp import AutoTurnError, PromptSubmissionError
 from drivers.semi import SemiDriver
 
 
@@ -201,34 +201,49 @@ def _select_driver(project_dir, mock_response, commands, connections, control=No
     return auto
 
 
-def _exchange(driver, prompt, project_dir, mock_response, commands, connections, *, control=None, images=(),
-              new_turn=True):
+def _exchange(driver, build_prompt, project_dir, mock_response, commands, connections, *, control=None, images=(),
+              nudge=False):
+    prompt = _PROTOCOL_NUDGE if nudge else build_prompt()
+    recovery = None
     while True:
         try:
             if control is not None:
                 control.checkpoint()
             if isinstance(driver, SemiDriver):
                 with driver.clipboard_access():
-                    driver.attach_images(images)
+                    driver.attach_images(() if nudge else images)
                     driver.send_prompt(prompt)
                     return driver, driver.receive_response()
             with held(commands.auto_input, control):
-                if new_turn:
-                    limit = commands.settings()["chat_turn_limit"]
-                    if limit and commands.turns.count(driver.provider) >= limit:
+                limit = commands.settings()["chat_turn_limit"]
+                if recovery or (not nudge and limit and commands.turns.count(driver.provider) >= limit):
+                    if not recovery:
                         commands.log.write(f"[CHAT] Turn limit ({limit}) reached -> rotating to new chat")
-                        try:
-                            commands.new_chat(driver)
-                        except CDPConnectionError as error:
-                            raise AutoTurnError(f"Could not start a new {driver.provider} chat: {error}") from error
-                driver.attach_images(images)
+                    commands.turns.rotated_this_turn = True
+                    try:
+                        commands.new_chat(driver)
+                    except CDPConnectionError as error:
+                        raise AutoTurnError(f"Could not start a new {driver.provider} chat: {error}") from error
+                    if recovery:
+                        commands.log.write(f"[CHAT] {recovery} -> rotated to new chat")
+                        prompt = build_prompt()
+                        if nudge:
+                            prompt += "\n\n" + _PROTOCOL_NUDGE
+                driver.attach_images(images if not nudge or recovery else ())
                 driver.send_prompt(prompt)
-                if new_turn:
+                if not nudge or recovery:
                     commands.turns.sent(driver.provider)
             return driver, driver.receive_response()
         except DriverSettingsChanged:
             driver = _select_driver(project_dir, mock_response, commands, connections, control)
         except AutoTurnError as error:
+            if driver.provider == "chatgpt" and not commands.turns.rotated_this_turn:
+                if isinstance(error, ContextWindowFull):
+                    recovery = "Context window full"
+                    continue
+                if isinstance(error, PromptSubmissionError) and commands.turns.count(driver.provider) >= 1:
+                    recovery = "Send blocked"
+                    continue
             commands.bugs.failure("CDP", error, details=error.diagnostics)
             raise
         except CDPConnectionError as error:
@@ -241,7 +256,7 @@ def run_session(project_dir, request, mock_response, max_turns=None, *, assume_y
         if commands is None:
             commands = ShellCommands(project_dir, assume_yes)
             connections.callback(commands.browser.close_managed_browser)
-        commands.turns.task_turn = 0
+        commands.turns.begin_turn(0)
         prompt_request, images = resolve_references(project_dir, request)
         start_task(project_dir, request)
         commands.log.write("Task started")
@@ -268,29 +283,34 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
         if limit and turn >= limit:
             break
         turn += 1
-        commands.turns.task_turn = turn
+        commands.turns.begin_turn(turn)
         if driver_settings() != active_settings:
             if isinstance(driver, AutoDriver):
                 driver.close()
             driver = _select_driver(project_dir, mock_response, commands, connections, control)
             active_settings = driver_settings()
-        prompt = turn_prompt(project_dir, request, previous, turn)
         guidance = control.next_guidance() if control is not None else ""
-        if guidance:
-            prompt += f"\n\n## Updated user instructions\n\n{guidance}"
+
+        def build_prompt():
+            prompt = turn_prompt(project_dir, request, previous, turn)
+            if guidance:
+                prompt += f"\n\n## Updated user instructions\n\n{guidance}"
+            return prompt
+
+        turn_images = images if turn == 1 else ()
         commands.log.write(f"Turn {turn} started")
         prior_bugs = commands.bugs.read()
         started = time.monotonic()
         initial_prose = None
         try:
-            driver, response = _exchange(driver, prompt, project_dir, mock_response, commands, connections,
-                                         control=control, images=images if turn == 1 else ())
+            driver, response = _exchange(driver, build_prompt, project_dir, mock_response, commands, connections,
+                                         control=control, images=turn_images)
             if not nudged and _chatgpt_prose(driver, response):
                 initial_prose = response
                 nudged = True
                 commands.log.write("[CHATGPT] Requesting GRAFT tags (once)")
-                driver, response = _exchange(driver, _PROTOCOL_NUDGE, project_dir, mock_response, commands,
-                                             connections, control=control, new_turn=False)
+                driver, response = _exchange(driver, build_prompt, project_dir, mock_response, commands,
+                                             connections, control=control, images=turn_images, nudge=True)
         except UserQuit:
             commands.log.write(f"Turn {turn} ended (cancelled)")
             commands.notify("GRAFT run stopped by user.")
@@ -324,7 +344,11 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
         waiting_for_read = any(report["type"] in INSPECTIONS for report in reports)
         denied_run = any(report["type"] == "RUN" and report.get("skipped") for report in reports)
         open_plan = done and not only_say and has_open_plan(project_dir)
-        if done and failed_verification is not None:
+        action_failed = any(report["type"] in {"WRITE", "PATCH", "RUN"} and not report["ok"]
+                            and not report.get("skipped") for report in reports)
+        if done and action_failed:
+            reports.append({"type": "DONE", "ok": False, "error": "Ignored because an action failed in this turn"})
+        elif done and failed_verification is not None:
             reports.append({"type": "DONE", "ok": False, "error": "Fix the verification failure before DONE"})
         elif done and waiting_for_read:
             reports.append({"type": "DONE", "ok": False, "error": "Review inspection results in the next turn before DONE"})
@@ -336,6 +360,7 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
             reports.append({"type": "DONE", "ok": True})
         if done:
             _log_result(commands.log.write, reports[-1])
+            done = reports[-1]["ok"]
         if all(report["ok"] for report in reports):
             if verification is not None:
                 commands.bugs.resolved("VERIFY", prior_bugs)
@@ -360,7 +385,7 @@ def _run_turns(project_dir, request, mock_response, max_turns, driver, commands,
         if failed_verification is not None and verification is None:
             previous += "\n\n## Unresolved verification failure\n\n"
             previous += json.dumps(failed_verification, ensure_ascii=False, indent=2)
-        if done and failed_verification is None and not waiting_for_read and not denied_run and not open_plan:
+        if done:
             sync_project_tree(project_dir)
             return 0 if all(report["ok"] for report in reports) else 1
 

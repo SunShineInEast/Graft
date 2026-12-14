@@ -16,6 +16,11 @@ class TurnCounters:
 
     task_turn: int = 0
     chat_turns: dict = field(default_factory=dict)
+    rotated_this_turn: bool = False
+
+    def begin_turn(self, turn):
+        self.task_turn = turn
+        self.rotated_this_turn = False
 
     def count(self, provider):
         return self.chat_turns.get(provider, 0)

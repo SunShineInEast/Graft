@@ -16,12 +16,13 @@ sys.path.insert(0, str(SANDBOX / ".graft"))
 
 import graft
 from core import config, session, state
+from core.attachments import resolve_references
 from core.parser import ParseError, parse_response
 from core.repl import Repl
 from core.shell import ShellCommands
 from core.work import ConsoleBroker
-from drivers.auto import AutoDriver
-from drivers.cdp import AutoTurnError, CDPConnectionError, CDPTimeoutError, ChatResponseTimeout
+from drivers.auto import AutoDriver, ContextWindowFull
+from drivers.cdp import AutoTurnError, CDPConnectionError, CDPTimeoutError, ChatResponseTimeout, PromptSubmissionError
 from drivers.provider_ui import READ_UI, RETRY_UI
 
 
@@ -167,6 +168,164 @@ class Project(unittest.TestCase):
         self.assertEqual(self.driver.send_prompt.call_count, 1)
         self.assertIn("Task cancelled", self.logs())
         self.assertNotIn("User Clarification:", self.document())
+
+    def test_references_ignore_protocol_and_email(self):
+        request = "@@@ASK@@@, @@literal @@@DONE@@@ user@domain.com\nabc123@file @@@READ: a.txt@@@ (@not-a-file)"
+        self.assertEqual(resolve_references(self.root, request), (request, []))
+
+    def test_references_keep_valid_paths_with_punctuation(self):
+        (self.root / "note.txt").write_text("nội dung", encoding="utf-8")
+        (self.root / "two words.txt").write_text("quoted", encoding="utf-8")
+        image = self.root / "diagram.png"
+        image.touch()
+        for punctuation in (",", ".", ";", ")", ")."):
+            with self.subTest(punctuation=punctuation):
+                text, images = resolve_references(
+                    self.root, f'@note.txt{punctuation} @@@DONE@@@ user@domain.com\n@"two words.txt", @diagram.png;')
+                self.assertIn("@@@DONE@@@ user@domain.com", text)
+                self.assertIn("## Referenced file: note.txt\n\nnội dung", text)
+                self.assertIn("## Referenced file: two words.txt\n\nquoted", text)
+                self.assertEqual(images, [image])
+        with self.assertRaises(FileNotFoundError):
+            resolve_references(self.root, "@missing.txt,")
+
+    def test_chat_limit_defaults_to_eight_and_can_change(self):
+        self.assertEqual(config.get_setting("chat_turn_limit"), 8)
+        self.exchange(["@@@TREE@@@"] * 8 + [DONE])
+        self.assertEqual(session.run_session(self.root, "long", None, commands=self.shell), 0)
+        self.driver.page_command.assert_called_once()
+        self.assertIn("Turn limit (8)", self.logs())
+        with redirect_stdout(io.StringIO()):
+            self.shell.dispatch("/config set chat_turn_limit 12")
+        self.assertEqual(config.get_setting("chat_turn_limit"), 12)
+
+    def test_context_full_rebuilds_current_turn_after_navigation(self):
+        self.exchange(["@@@TREE@@@", DONE])
+        self.driver.send_prompt.side_effect = [None, ContextWindowFull("Context window full"), None]
+        def refresh(*args):
+            state.record_clarification(self.root, "update", "added during rotation")
+        self.driver.wait_for_page.side_effect = refresh
+        self.assertEqual(session.run_session(self.root, "project", None, 2, commands=self.shell), 0)
+        self.driver.page_command.assert_called_once_with("Page.navigate", url="https://chatgpt.com/")
+        self.assertEqual(self.shell.turns.task_turn, 2)
+        self.assertEqual(self.shell.turns.count("chatgpt"), 1)
+        self.assertEqual(self.driver.send_prompt.call_count, 3)
+        before, after = [call.args[0] for call in self.driver.send_prompt.call_args_list[-2:]]
+        self.assertNotIn("added during rotation", before)
+        self.assertIn("added during rotation", after)
+        self.assertIn(self.document().strip(), after)
+        self.assertIn('"type": "TREE"', after)
+        self.assertIn("[CHAT] Context window full -> rotated to new chat", self.logs())
+        self.assertEqual(self.logs().count("Turn 2 started"), 1)
+
+    def test_context_detected_before_and_immediately_after_send(self):
+        d = self.driver
+        d._connection = Mock()
+        d._evaluate = Mock(return_value={"issue": "context_full"})
+        with self.assertRaises(ContextWindowFull):
+            d.attach_images([self.root / "diagram.png"])
+        d._connection.set_file_inputs.assert_not_called()
+        with self.assertRaises(ContextWindowFull):
+            d.send_prompt("prompt")
+        d._connection.click.assert_not_called()
+        d._settled_chatgpt_composer = Mock(return_value={
+            "baseline": {"count": 1, "text": "", "busy": False}, "draft": False})
+        d._focus_chatgpt = Mock()
+        d._paste_chatgpt = Mock()
+        d._evaluate.side_effect = [{"state": "ready"}, {"state": "ready", "x": 12, "y": 34},
+                                   {"issue": "context_full", "ready": True}]
+        with self.assertRaises(ContextWindowFull):
+            d.send_prompt("prompt")
+        d._connection.click.assert_called_once()
+
+    def test_late_context_notice_retries_even_with_zero_chat_history(self):
+        self.exchange([ContextWindowFull("Context window full"), DONE])
+        image = self.root / "diagram.png"
+        image.touch()
+        self.assertEqual(session.run_session(self.root, "draw @diagram.png", None, 1, commands=self.shell), 0)
+        self.assertEqual(self.driver.send_prompt.call_count, 2)
+        self.assertEqual([c.args[0] for c in self.driver.attach_images.call_args_list], [[image], [image]])
+        self.assertEqual(self.shell.turns.count("chatgpt"), 1)
+        self.assertEqual(self.shell.turns.task_turn, 1)
+
+    def test_blocked_send_on_existing_chat_recovers_once(self):
+        self.shell.turns.sent("chatgpt")
+        self.exchange([DONE])
+        self.driver.send_prompt.side_effect = [PromptSubmissionError("blocked"), None]
+        self.assertEqual(session.run_session(self.root, "retry", None, 1, commands=self.shell), 0)
+        self.driver.page_command.assert_called_once()
+        self.assertIn("[CHAT] Send blocked -> rotated to new chat", self.logs())
+        self.assertEqual(self.shell.turns.count("chatgpt"), 1)
+
+    def test_context_during_protocol_nudge_preserves_task_in_new_chat(self):
+        self.exchange(["plain prose", DONE])
+        self.driver.send_prompt.side_effect = [None, ContextWindowFull("Context window full"), None]
+        self.assertEqual(session.run_session(self.root, "original request", None, 1, commands=self.shell), 0)
+        replay = self.driver.send_prompt.call_args.args[0]
+        self.assertIn(self.document().strip(), replay)
+        self.assertIn("original request", replay)
+        self.assertIn(session._PROTOCOL_NUDGE, replay)
+        self.assertEqual(self.shell.turns.count("chatgpt"), 1)
+
+    def test_proactive_rotation_already_used_this_turn(self):
+        self.exchange([])
+        config.set_setting("chat_turn_limit", 1)
+        self.shell.turns.sent("chatgpt")
+        self.driver.send_prompt.side_effect = ContextWindowFull("Context window full")
+        with self.assertRaises(ContextWindowFull):
+            session.run_session(self.root, "test", None, commands=self.shell)
+        self.driver.page_command.assert_called_once()
+        self.driver.send_prompt.assert_called_once()
+
+    def test_context_full_reported_by_response_poll(self):
+        driver = self.ui_driver("chatgpt", ["context_full"])
+        with self.assertRaises(ContextWindowFull):
+            driver.receive_response()
+        driver._read_response.assert_called_once()
+        driver._evaluate.assert_not_called()
+
+    def test_no_unbounded_rotation_or_retry_on_ambiguous_submission(self):
+        self.exchange([])
+        self.driver.send_prompt.side_effect = PromptSubmissionError("blocked")
+        with self.assertRaises(PromptSubmissionError):
+            session.run_session(self.root, "first", None, commands=self.shell)
+        self.driver.page_command.assert_not_called()
+        self.shell.turns.sent("chatgpt")
+        self.driver.send_prompt.side_effect = AutoTurnError("ambiguous")
+        with self.assertRaisesRegex(AutoTurnError, "ambiguous"):
+            session.run_session(self.root, "second", None, commands=self.shell)
+        self.driver.page_command.assert_not_called()
+        self.driver.send_prompt.side_effect = ContextWindowFull("Context window full")
+        with self.assertRaises(ContextWindowFull):
+            session.run_session(self.root, "third", None, commands=self.shell)
+        self.driver.page_command.assert_called_once()
+        self.assertEqual(self.driver.send_prompt.call_count, 4)
+
+    def test_done_ignored_until_failed_patch_is_fixed(self):
+        target = self.root / "note.txt"
+        target.write_text("old\n", encoding="utf-8")
+        bad = "@@@PATCH: note.txt@@@\n@@@SEARCH@@@\nmissing\n@@@REPLACE@@@\nnew\n@@@END@@@"
+        first = "\n".join((bad, UPDATE, DONE))
+        self.exchange([first, first.replace("missing", "old")])
+        self.assertEqual(session.run_session(self.root, "fix", None, commands=self.shell), 0)
+        self.assertEqual(target.read_text(encoding="utf-8"), "new\n")
+        self.assertIn("SEARCH block was not found", self.driver.send_prompt.call_args.args[0])
+        self.assertEqual(self.logs().count("[DONE] Ignored because an action failed in this turn"), 1)
+        self.assertEqual(self.logs().count("[DONE] OK"), 1)
+        journal = next((self.folder / "logs").glob("run-*-turn-01.json"))
+        results = json.loads(journal.read_text(encoding="utf-8"))["results"]
+        self.assertEqual([(r["type"], r["ok"]) for r in results],
+                         [("PATCH", False), ("UPDATE_GRAFT", True), ("DONE", False)])
+
+    def test_failed_write_and_run_each_block_done(self):
+        self.shell.assume_yes = True
+        failed_write = "\n".join((WRITE.replace("note.txt", "../outside.txt"), UPDATE, DONE))
+        failed_run = f'@@@RUN@@@\n"{sys.executable}" -c "raise SystemExit(7)"\n@@@END@@@\n{DONE}'
+        self.exchange([failed_write, failed_run, DONE])
+        self.assertEqual(session.run_session(self.root, "fix", None, commands=self.shell), 0)
+        self.assertEqual(self.logs().count("[DONE] Ignored because an action failed in this turn"), 2)
+        self.assertIn('"exit_code": 7', self.driver.send_prompt.call_args.args[0])
+        self.assertEqual(self.shell.turns.task_turn, 3)
 
     def test_rollovers_use_same_driver(self):
         config.set_setting("max_turns", 0)

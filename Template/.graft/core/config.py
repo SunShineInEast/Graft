@@ -22,7 +22,7 @@ DEFAULT_SETTINGS = {
     "response_timeout": 180,
     "start_timeout": 45,
     "max_turns": 15,
-    "chat_turn_limit": 15,
+    "chat_turn_limit": 8,
     "local_supervisor_url": "",
     "local_supervisor_model": "local-model",
     "afk_auto_ask": False,

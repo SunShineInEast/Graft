@@ -16,7 +16,7 @@ from drivers.composer import (CHATGPT_BUTTON_DIAGNOSTICS, CHATGPT_COMPOSER_SCOPE
                               CHATGPT_POST_SEND, CHATGPT_SEND, CLICK_SEND, FILL_COMPOSER, FOCUS_COMPOSER, OPEN_UPLOAD,
                               PROVIDER_EDITORS, UPLOAD_READY_TO_SEND, locate_chatgpt, prepare_composer)
 from drivers.provider_tabs import ordered_provider_tabs
-from drivers.provider_ui import READ_UI, RETRY_UI, UI_STATUS
+from drivers.provider_ui import CONTEXT_GUARD, READ_UI, RETRY_UI, UI_STATUS
 from drivers.targets import PROVIDER_PAGES, matches_provider
 
 
@@ -263,6 +263,10 @@ _CHATGPT_DOM_ERROR_LIMIT = 3
 _CHATGPT_DEBUG_PATH = ".graft/logs/chatgpt_debug.json"
 _CHATGPT_POLL_DEBUG_PATH = ".graft/logs/chatgpt_poll_debug.json"
 _CHATGPT_POLL_DEBUG_DELAY = 5.0
+
+
+class ContextWindowFull(AutoTurnError):
+    """The current conversation no longer accepts messages."""
 
 
 class AutoDriver(BaseDriver):
@@ -562,6 +566,9 @@ class AutoDriver(BaseDriver):
         if not files:
             return
         self.activate_tab()
+        if self.provider == "chatgpt":
+            # The full-context dialog may block the upload control itself.
+            self._composer_step("return {};", None)
         if self._connection.set_file_inputs(files):
             self._images_pending = True
             return
@@ -575,21 +582,27 @@ class AutoDriver(BaseDriver):
             time.sleep(0.2)
         raise CDPConnectionError(f"Could not find the image upload input for {self.provider}")
 
+    def _composer_step(self, script, prompt, **options):
+        result = self._evaluate(CONTEXT_GUARD + script, prompt, **options)
+        if result.get("issue") == "context_full":
+            raise ContextWindowFull("ChatGPT: Context window full")
+        return result
+
     def _settled_chatgpt_composer(self):
         script = locate_chatgpt(self._response_script())
         deadline = self._clock() + _READY_TIMEOUT
-        ready = self._evaluate(script, False, retry_timeout=True, deadline=deadline)
+        ready = self._composer_step(script, False, retry_timeout=True, deadline=deadline)
         while deadline - self._clock() >= _CHATGPT_SETTLEMENT_INTERVAL:
             time.sleep(_CHATGPT_SETTLEMENT_INTERVAL)
-            ready = self._evaluate(script, True, retry_timeout=True, deadline=deadline)
+            ready = self._composer_step(script, True, retry_timeout=True, deadline=deadline)
             if ready["ready"]:
                 return ready
-        raise CDPConnectionError(f"ChatGPT composer was not ready: {ready.get('reason')}")
+        raise PromptSubmissionError(f"ChatGPT composer was not ready: {ready.get('reason')}")
 
     def _focus_chatgpt(self, ready):
         self._connection.click(ready["x"], ready["y"])
         if self._evaluate(CHATGPT_FOCUSED, retry_timeout=True) is not True:
-            raise CDPConnectionError("ChatGPT composer did not receive focus")
+            raise PromptSubmissionError("ChatGPT composer did not receive focus")
 
     def _insert_chatgpt(self, prompt):
         self._connection.call("Input.insertText", text=prompt)
@@ -620,6 +633,8 @@ class AutoDriver(BaseDriver):
         self._chatgpt_prompt_sample = " ".join(prompt.split())[:120]
         ready = self._settled_chatgpt_composer()
         self._baseline = self._validate_response(ready.get("baseline"))
+        if self._baseline.get("issue") == "context_full":
+            raise ContextWindowFull("ChatGPT: Context window full")
         if self._baseline.get("issue") == "rate_limited":
             raise AutoTurnError("chatgpt: rate_limited")
         self._focus_chatgpt(ready)
@@ -637,8 +652,8 @@ class AutoDriver(BaseDriver):
                     return
                 mode = button_mode if button["state"] == "ready" else "enter"
                 started = self._clock()
-                outcome = self._evaluate(CHATGPT_SEND, {**baseline, "mode": mode, "draft": prompt},
-                                         deadline=started + _CHATGPT_POST_SEND_TIMEOUT)
+                outcome = self._composer_step(CHATGPT_SEND, {**baseline, "mode": mode, "draft": prompt},
+                                              deadline=started + _CHATGPT_POST_SEND_TIMEOUT)
                 state = outcome["state"]
                 if state == "submitted":
                     self._chatgpt_started = outcome["started"]
@@ -652,6 +667,8 @@ class AutoDriver(BaseDriver):
                     self._connection.key("Enter", "Enter", 13, modifiers=0, timeout=_CHATGPT_POST_SEND_TIMEOUT)
                 elif state != "clicked":
                     continue
+            except ContextWindowFull:
+                raise
             except CDPConnectionError as error:
                 last_error = error
                 self.close()
@@ -659,19 +676,23 @@ class AutoDriver(BaseDriver):
             try:
                 if self._verify_chatgpt_send():
                     return
+            except ContextWindowFull:
+                raise
             except CDPConnectionError as error:
                 last_error = error
                 self.close()
         diagnostics = self._chatgpt_button_diagnostics()
         if last_error is not None:
             diagnostics.append(f"CDP: {last_error}")
+            raise AutoTurnError("ChatGPT submission could not be confirmed after a CDP error",
+                                diagnostics=diagnostics) from last_error
         raise PromptSubmissionError("ChatGPT could not send the prompt after 2 attempts", diagnostics=diagnostics)
 
     def _wait_chatgpt_send(self, baseline):
         deadline = self._clock() + _CHATGPT_SEND_TIMEOUT
         while self._clock() < deadline:
             try:
-                button = self._evaluate(CHATGPT_SEND, baseline, retry_timeout=True, deadline=deadline)
+                button = self._composer_step(CHATGPT_SEND, baseline, retry_timeout=True, deadline=deadline)
             except CDPTimeoutError:
                 self.close()
                 break
@@ -692,11 +713,7 @@ class AutoDriver(BaseDriver):
         deadline = self._clock() + _CHATGPT_POST_SEND_TIMEOUT
         baseline = {**self._baseline, "allowEmpty": self._chatgpt_sent_at is not None}
         while self._clock() < deadline:
-            try:
-                result = self._evaluate(CHATGPT_POST_SEND, baseline, retry_timeout=True, deadline=deadline)
-            except CDPTimeoutError:
-                self.close()
-                break
+            result = self._composer_step(CHATGPT_POST_SEND, baseline, retry_timeout=True, deadline=deadline)
             if result["ready"]:
                 self._chatgpt_started = result["started"]
                 return True
@@ -706,6 +723,8 @@ class AutoDriver(BaseDriver):
     def send_prompt(self, prompt):
         try:
             self._submit(prompt)
+        except ContextWindowFull:
+            raise
         except CDPConnectionError as error:
             self._diagnose_failure(error)
             raise
@@ -754,6 +773,8 @@ class AutoDriver(BaseDriver):
                 status = result
         except CDPConnectionError:
             pass
+        if self.provider == "chatgpt" and status.get("issue") == "context_full":
+            raise ContextWindowFull("ChatGPT: Context window full") from error
         supervisor = self._supervisor
         label = supervisor.classify(self.provider, status.get("buttons", [])) if supervisor else ""
         report = self._progress or print
@@ -767,6 +788,8 @@ class AutoDriver(BaseDriver):
     def receive_response(self, *, prefer_code=True):
         try:
             return self._receive_response(prefer_code=prefer_code)
+        except ContextWindowFull:
+            raise
         except CDPConnectionError as error:
             self._diagnose_failure(error)
             if isinstance(error, AutoTurnError):
@@ -842,6 +865,8 @@ class AutoDriver(BaseDriver):
             dom_errors.clear()
             now = self._clock()
             issue = reply.get("issue")
+            if chatgpt and issue == "context_full":
+                raise ContextWindowFull("ChatGPT: Context window full")
             if issue == "rate_limited":
                 raise AutoTurnError(f"{self.provider}: rate_limited")
             if issue in {"network_error", "regenerate_needed"}:

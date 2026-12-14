@@ -1,7 +1,40 @@
 """Read current provider notices without treating prompt or code text as UI."""
 
-UI_STATUS = r"""
+CHATGPT_CONTEXT = r"""
+    function contextWindowFull() {
+        if (!provider.primary || !document.body) return false;
+        // The banner can be an ordinary div, not a dialog. Skip entire message and draft
+        // subtrees so a task discussing the banner cannot trigger a new conversation.
+        const ignore = provider.users + ', ' + provider.responses +
+            ', [data-turn], user-query, pre, code, textarea, [contenteditable], #prompt-textarea,' +
+            ' script, style, noscript, [hidden], [aria-hidden="true"], [data-ad], nav';
+        const text = /context\s+window\s+full|start\s+a\s+new\s+chat\s+with\s+an\s+automatic\s+summary/i;
+        const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+                if (node.nodeType === Node.ELEMENT_NODE) {
+                    if (node.matches(ignore)) return NodeFilter.FILTER_REJECT;
+                    // A title or summary can wrap individual words in inline elements.
+                    if (node.matches('dialog, [role="dialog"], [role="alert"], [role="heading"], h1, h2, h3') &&
+                        !node.querySelector(ignore) && text.test(node.innerText)) return NodeFilter.FILTER_ACCEPT;
+                    return NodeFilter.FILTER_SKIP;
+                }
+                return text.test(node.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+            }
+        });
+        while (nodes.nextNode()) {
+            const node = nodes.currentNode;
+            const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+            if (element.getClientRects().length && getComputedStyle(element).visibility === 'visible') return true;
+        }
+        return false;
+    }
+"""
+
+CONTEXT_GUARD = CHATGPT_CONTEXT + "if (contextWindowFull()) return {issue: 'context_full'};\n"
+
+UI_STATUS = CHATGPT_CONTEXT + r"""
     function providerStatus(retry = false, diagnostics = false) {
+        if (contextWindowFull()) return {issue: 'context_full', buttons: []};
         const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
         const label = el => (el.innerText?.trim() || el.getAttribute('aria-label') ||
                              el.getAttribute('data-testid') || '').trim().slice(0, 80);

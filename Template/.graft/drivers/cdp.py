@@ -36,7 +36,7 @@ class AutoTurnError(CDPConnectionError):
 
 
 class PromptSubmissionError(AutoTurnError):
-    """Prompt submission failed or was ambiguous and must not be replayed automatically."""
+    """The composer blocked submission. Ambiguous delivery uses AutoTurnError instead."""
 
 
 class ChatResponseTimeout(AutoTurnError):
